@@ -193,7 +193,7 @@ def main() -> int:
     ap.add_argument("--stop-epoch", type=int, default=None,
                     help="end early at this step; the lr schedule still spans --epochs")
     ap.add_argument("--terrain-input", action="store_true",
-                    help="the encoder also reads each subdomain's ground height map (--latent encoder)")
+                    help="the latent also reads each subdomain's ground height map (--latent raw or encoder)")
     args = ap.parse_args()
 
     if min(args.epochs, args.batch_cases, args.log_every, args.checkpoint_every) < 1:
@@ -251,8 +251,8 @@ def main() -> int:
             )
 
         # All ranks construct an identical model.
-        if args.terrain_input and args.latent != "encoder":
-            raise ValueError("--terrain-input needs --latent encoder")
+        if args.terrain_input and args.latent == "pod":
+            raise ValueError("--terrain-input needs --latent raw or encoder")
         read_latent = "pod" if args.latent == "pod" else "raw_terrain" if args.terrain_input else "raw"
         read = lambda p: read_conditional_case(p, read_latent, args.initial_from_targets, args.time_mean)
         first = read(all_paths[0])
@@ -268,7 +268,13 @@ def main() -> int:
             if args.terrain_input:
                 encoder.set_terrain_stats(*_terrain_stats(all_paths))
         elif args.latent == "raw":
-            encoder = RawProjection(z_dim, args.encoder_dim)
+            grid = None
+            if args.terrain_input:
+                with np.load(all_paths[0]) as blob:
+                    grid = tuple(int(v) for v in blob["initial_grid"][:2])
+            encoder = RawProjection(z_dim, args.encoder_dim, terrain_grid=grid)
+            if args.terrain_input:
+                encoder.set_terrain_stats(*_terrain_stats(all_paths))
 
         # Each rank loads only its own portion of the dataset.
         paths = all_paths[rank::world]

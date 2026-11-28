@@ -689,6 +689,36 @@ def test_terrain_encoder_trains(tmp_path):
     assert any(not torch.equal(a, p) for a, p in zip(before, encoder.ter.parameters()))
 
 
+def test_raw_projection_terrain(tmp_path):
+    """Raw projection with terrain: same channels as the encoder, the height map changes the
+    latent, it trains; without terrain the checkpoint keys stay weight and bias."""
+    from wrf_pinn.data.conditional_case import read_conditional_case
+    from wrf_pinn.models.conditional import RawProjection
+    assert set(RawProjection(10, 4).state_dict()) == {"weight", "bias"}
+    paths = []
+    for i in range(6):
+        _write_raw_case_npz(tmp_path / f"c{i}.npz", i)
+        h = _add_terrain_grid(tmp_path / f"c{i}.npz", i)
+        paths.append(str(tmp_path / f"c{i}.npz"))
+    z = torch.from_numpy(read_conditional_case(paths[5], "raw_terrain").z)[None]
+    torch.manual_seed(0)
+    proj = RawProjection(z.shape[1], 8, terrain_grid=(3, 3), width=4)
+    proj.set_terrain_stats(100.0, 50.0, 20.0)
+    assert proj.weight.shape[1] == z.shape[1] - 9
+    ch = proj.split_terrain(z).numpy()[0]
+    np.testing.assert_allclose(ch[0], (h - h.mean()) / 20.0, rtol=1e-5, atol=1e-5)
+    z2 = z.clone()
+    z2[0, -9:] += torch.from_numpy(np.linspace(0, 200, 9, dtype=np.float32))
+    assert not torch.equal(proj(z), proj(z2))
+    model = ConditionalModel(z.shape[1], ConditionalModelConfig(hidden_layers=2, hidden_width=32), proj)
+    cfg = ConditionalTrainConfig(epochs=60, batch_cases=4, cases_per_pass=2, device="cpu",
+                                 log_every=100, latent="raw_terrain", **_DATA_ONLY)
+    before = [p.detach().clone() for p in proj.ter.parameters()]
+    hist = train_conditional(model, config=cfg, case_paths=paths)
+    assert hist.total[-1] < hist.total[0]
+    assert any(not torch.equal(a, p) for a, p in zip(before, proj.ter.parameters()))
+
+
 def test_grid_index_coordinates_converted_to_metres():
     """Cases storing x, y as grid indices: scaling x, y by the spacing (and the terrain's
     x, y with terrain_xy_scale) leaves model coordinates unchanged and gives slopes in m/m."""

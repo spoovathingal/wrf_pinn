@@ -144,6 +144,22 @@ def inverse_transform_state(state: torch.Tensor, config: ConditionalModelConfig)
         raw_state = torch.cat((raw_state[:, :index], raw, raw_state[:, index + 1:]), dim=1)
     return raw_state
 
+def _conv_stack(C, cin: int, width: int) -> nn.Sequential:
+    """Three stride-2 convs (width, 2 width, 4 width) with GELU, flattened."""
+    return nn.Sequential(
+        C(cin, width, 3, 2, 1), nn.GELU(), C(width, 2 * width, 3, 2, 1), nn.GELU(),
+        C(2 * width, 4 * width, 3, 2, 1), nn.GELU(), nn.Flatten())
+
+
+def _terrain_channels(h: torch.Tensor, grid: tuple[int, int], stats: torch.Tensor) -> torch.Tensor:
+    """Heights (k, nx*ny), x slow -> (k, 2, nx, ny): shape (height minus subdomain mean, over
+    stats[2]) and subdomain mean ((mean - stats[0]) / stats[1])."""
+    h = h.reshape(h.shape[0], *grid)
+    mean = h.mean(dim=(1, 2), keepdim=True)
+    level = ((mean - stats[0]) / stats[1]).expand_as(h)
+    return torch.stack([(h - mean) / stats[2], level], dim=1)
+
+
 class RawEncoder(nn.Module):
     """Raw z (bnd_raw then ini_raw, flattened per case) -> latent. 3-D convs over the
     initial field (n_state, nz, nx, ny); 2-D convs over each side face, with times x
@@ -166,9 +182,7 @@ class RawEncoder(nn.Module):
         nf, nt, fl, _ = bnd_shape
         self.n_bnd = nf * nt * fl * nv
         self.n_ini = nv * nz * nx * ny
-        conv = lambda C, cin: nn.Sequential(
-            C(cin, width, 3, 2, 1), nn.GELU(), C(width, 2 * width, 3, 2, 1), nn.GELU(),
-            C(2 * width, 4 * width, 3, 2, 1), nn.GELU(), nn.Flatten())
+        conv = lambda C, cin: _conv_stack(C, cin, width)
         self.ini = conv(nn.Conv3d, nv)
         self.bnd = conv(nn.Conv2d, nt * nv)
         with torch.no_grad():
@@ -196,10 +210,7 @@ class RawEncoder(nn.Module):
 
     def split_terrain(self, z: torch.Tensor) -> torch.Tensor:
         """z (k, n) -> terrain channels (k, 2, nx, ny): shape and subdomain mean, standardized."""
-        h = z[:, self.n_bnd + self.n_ini:].reshape(z.shape[0], *self.ini_shape[2:])
-        mean = h.mean(dim=(1, 2), keepdim=True)
-        level = ((mean - self.ter_stats[0]) / self.ter_stats[1]).expand_as(h)
-        return torch.stack([(h - mean) / self.ter_stats[2], level], dim=1)
+        return _terrain_channels(z[:, self.n_bnd + self.n_ini:], self.ini_shape[2:], self.ter_stats)
 
     def set_terrain_stats(self, mean: float, std: float, shape_std: float) -> None:
         """Mean and spread of subdomain-mean height, and spread of height about it (m)."""
@@ -224,11 +235,36 @@ class RawEncoder(nn.Module):
 
 
 class RawProjection(nn.Linear):
-    """Raw z (flattened, as RawEncoder takes it) -> latent through one linear layer."""
+    """Raw z (flattened, as RawEncoder takes it) -> latent through one linear layer.
+    terrain_grid=(nx, ny): z ends with the ground height (m) on that grid (x slow); its shape
+    and mean channels (as in RawEncoder) go through 2-D convs and a linear layer, added to
+    the projection of the rest of z."""
 
-    def __init__(self, in_dim: int, out_dim: int = 256) -> None:
-        super().__init__(in_dim, out_dim)
+    def __init__(self, in_dim: int, out_dim: int = 256,
+                 terrain_grid: "tuple[int, int] | None" = None, width: int = 32) -> None:
+        self.n_ter = 0 if terrain_grid is None else terrain_grid[0] * terrain_grid[1]
+        super().__init__(in_dim - self.n_ter, out_dim)
         self.out_dim = out_dim
+        self.terrain = terrain_grid is not None
+        if self.terrain:
+            self.terrain_grid = tuple(terrain_grid)
+            self.register_buffer("ter_stats", torch.tensor([0.0, 1.0, 1.0]))
+            stack = _conv_stack(nn.Conv2d, 2, width)
+            with torch.no_grad():
+                n = stack(torch.zeros(1, 2, *self.terrain_grid)).shape[1]
+            self.ter = nn.Sequential(stack, nn.Linear(n, out_dim))
+
+    def set_terrain_stats(self, mean: float, std: float, shape_std: float) -> None:
+        """Mean and spread of subdomain-mean height, and spread of height about it (m)."""
+        self.ter_stats.copy_(torch.tensor([mean, max(std, 1e-6), max(shape_std, 1e-6)]))
+
+    def split_terrain(self, z: torch.Tensor) -> torch.Tensor:
+        return _terrain_channels(z[:, -self.n_ter:], self.terrain_grid, self.ter_stats)
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        if not self.terrain:
+            return super().forward(z)
+        return super().forward(z[:, :-self.n_ter]) + self.ter(self.split_terrain(z))
 
 
 class ConditionalModel(nn.Module):
