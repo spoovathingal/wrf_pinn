@@ -67,6 +67,10 @@ class Cases:
         for i in range(0, n, 256):
             x, y = self.raw(np.arange(i, min(i + 256, n)))
             self.xr[i:i + len(x)] = ((x - mu) / sd).to(where, dt); self.yr[i:i + len(x)] = y.to(where, dt)
+        if not self.on_gpu:                                                      # 3 pinned staging buffers for async copies
+            self.ring = [(torch.empty((args.batch, 5) + shape, dtype=dt).pin_memory(),
+                          torch.empty((args.batch, 3) + shape, dtype=dt).pin_memory(), torch.cuda.Event()) for _ in range(3)]
+            self.k = 0
         print(f"  {n} cases resident on {'GPU float32' if self.on_gpu else 'pinned CPU float16'} "
               f"({need / 2**30 * (1 if self.on_gpu else 0.5):.1f} GiB) in {time.time()-t0:.0f}s", flush=True)
 
@@ -75,8 +79,13 @@ class Cases:
         if self.on_gpu:
             rows = rows.to(self.xr.device)
             return self.xr[rows], self.yr[rows]
-        return (self.xr[rows].to(args.device, non_blocking=True).float(),
-                self.yr[rows].to(args.device, non_blocking=True).float())
+        bx, by, ev = self.ring[self.k]; self.k = (self.k + 1) % len(self.ring)
+        ev.synchronize()                                                         # last copy out of this buffer has finished
+        n = len(rows)
+        torch.index_select(self.xr, 0, rows, out=bx[:n]); torch.index_select(self.yr, 0, rows, out=by[:n])
+        x, y = bx[:n].to(args.device, non_blocking=True), by[:n].to(args.device, non_blocking=True)
+        ev.record()
+        return x.float(), y.float()
 
 
 tr, te = Cases("train", args.n_train), Cases("test", args.n_test)
