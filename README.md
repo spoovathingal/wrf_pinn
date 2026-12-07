@@ -14,6 +14,9 @@ The current model maps
 (x, y, z, t) -> (u, v, w, rho)
 ```
 
+The fluctuation branch (a Fourier neural operator that predicts u'u', v'v', w'w' from the 15-minute mean flow) is
+documented separately in [FLUCT_FNO.md](FLUCT_FNO.md).
+
 All coordinates and state values must be scaled before they enter this package.
 The code does not require a particular numerical range such as `[-1, 1]`; it
 requires every data source and the collocation domain to use the same scaling

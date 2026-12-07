@@ -94,6 +94,9 @@ xs = torch.cat([tr.raw(sample[i:i + 250])[0] for i in range(0, len(sample), 250)
 mu, sd = xs.mean((0, 2, 3, 4), keepdim=True), xs.std((0, 2, 3, 4), keepdim=True); del xs
 print(f"train {len(tr)} test {len(te)} cases, device {args.device}", flush=True)
 tr.resident(mu, sd, args.device); te.resident(mu, sd, args.device)
+torch.save({"mu": mu.cpu(), "sd": sd.cpu()}, args.out / "input_norm.pt")
+json.dump({"modes": args.modes, "width": args.width, "layers": args.layers, "inputs": ["u", "v", "w", "theta", "ground height"],
+           "outputs": NAMES, "units": "inputs m/s, K, m; outputs m^2/s^2"}, open(args.out / "config.json", "w"), indent=1)
 
 model = build_fluct_fno(5, 3, args.modes, args.width, args.layers).to(args.device)
 n_par = sum(p.numel() for p in model.parameters())
@@ -122,7 +125,7 @@ def evaluate(keep=0):
         x, t = te.batch(torch.arange(i, min(i + args.batch, len(te))))
         p = fwd(x)
         errs.append(relative_l2(p, t).cpu()); prof.append(relative_l2(p.mean((2, 3)), t.mean((2, 3))).cpu())
-        if i < keep: preds.append((p.cpu(), t.cpu()))
+        if i < keep: preds.append((p[:keep - i].cpu(), t[:keep - i].cpu()))
     model.train()
     return torch.cat(errs), torch.cat(prof), preds
 

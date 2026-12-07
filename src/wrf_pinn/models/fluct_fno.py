@@ -23,3 +23,25 @@ def relative_l2(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     """Relative L2 error per sample and output quantity, shape (n, c): ||pred - target|| / ||target||."""
     dims = tuple(range(2, pred.ndim))
     return (pred - target).pow(2).sum(dims).sqrt() / target.pow(2).sum(dims).sqrt().clamp_min(1e-12)
+
+
+def load_fluct_fno(run_dir, device: str = "cpu"):
+    """Trained model from a run folder written by scripts/train_fluct_fno.py: model.pt (weights), config.json (modes, width,
+    layers), input_norm.pt (per-channel input mean and std). Returns (model in eval mode, mu, sd)."""
+    import json
+    from pathlib import Path
+    run_dir = Path(run_dir)
+    cfg = json.load(open(run_dir / "config.json"))
+    model = build_fluct_fno(5, 3, cfg["modes"], cfg["width"], cfg["layers"])
+    model.load_state_dict(torch.load(run_dir / "model.pt", map_location=device, weights_only=False))
+    norm = torch.load(run_dir / "input_norm.pt", map_location=device)
+    return model.to(device).eval(), norm["mu"], norm["sd"]
+
+
+@torch.no_grad()
+def predict_variances(model, mu: torch.Tensor, sd: torch.Tensor, mean: torch.Tensor, height: torch.Tensor) -> torch.Tensor:
+    """u'u', v'v', w'w' (m^2/s^2), shape (n, 3, nx, ny, nz), from 15-minute mean u, v, w (m/s), theta (K), shape
+    (n, 4, nx, ny, nz), and ground height (m), shape (n, nx, ny), on the 32 x 32 x 51 subdomain grid."""
+    dev = next(model.parameters()).device
+    x = (inputs_from_fields(mean, height).to(dev) - mu.to(dev)) / sd.to(dev)
+    return model(x)
