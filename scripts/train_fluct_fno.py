@@ -21,7 +21,8 @@ ap.add_argument("--n-test", type=int, default=0, help="score on n random test ca
 ap.add_argument("--loss", choices=["rel_l2", "mse"], default="rel_l2",
                 help="rel_l2: relative L2 per case and quantity; mse: squared error in m^4/s^4 over all points")
 ap.add_argument("--log-every", type=int, default=500, help="steps between progress lines")
-ap.add_argument("--compile", action="store_true", help="torch.compile the model")
+ap.add_argument("--compile", action="store_true", help="torch.compile the model (slower than eager on the A100, 12-07)")
+ap.add_argument("--amp", action="store_true", help="bf16 autocast on CUDA (19%% faster on the A100, output within 0.6%%)")
 ap.add_argument("--max-steps", type=int, default=0, help="stop after this many steps (0 = all); for timing runs")
 ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu")
 args = ap.parse_args()
@@ -87,7 +88,12 @@ tr.resident(mu, sd, args.device); te.resident(mu, sd, args.device)
 
 model = build_fluct_fno(5, 3, args.modes, args.width, args.layers).to(args.device)
 n_par = sum(p.numel() for p in model.parameters())
-fwd = torch.compile(model) if args.compile else model
+net = torch.compile(model) if args.compile else model
+
+
+def fwd(x):
+    with torch.autocast("cuda", dtype=torch.bfloat16, enabled=args.amp and args.device == "cuda"):
+        return net(x).float()
 opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
 per_epoch = (len(tr) + args.batch - 1) // args.batch; steps = args.epochs * per_epoch
 sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=steps)
