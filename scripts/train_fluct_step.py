@@ -1,0 +1,231 @@
+"""Train the fluctuation-branch FNO to step the fluctuations forward one minute, from land15 cases read directly (no extracted set).
+
+Input  : window means of u, v, w, theta, rho_d, p' + ground height + the six fluctuations at minute r (13 channels).
+Output : u', v', w', theta', rho_d', p' at minute r + 1.
+A window (15 minutes) is predicted by starting from the simulation's minute 1 and stepping 14 times. Data loss only.
+
+Phase 1 trains single steps (14 per window per pass). Phase 2 trains --rollout-steps steps in a row, feeding predictions back.
+Each pass ends with a held-out rollout: per-variable one-step error, amplitude by minute (predicted rms / simulation rms) and the
+error of the level-mean variance profile per window. Saves model.pt, norm.pt, config.json, log.json, eval.npz."""
+import argparse, json, math, time
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader, Dataset
+
+from wrf_pinn.data.fluct_minutes import GRID, VARS, case_path, completion, read_window
+from wrf_pinn.models.fluct_fno import build_fluct_fno, relative_l2
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--cases-dir", type=Path, required=True, help="land15_8var root (metadata.json, train/, test/)")
+ap.add_argument("--out", type=Path, required=True)
+ap.add_argument("--n-train", type=int, default=0, help="random training windows, seed 0 (0 = all)")
+ap.add_argument("--n-test", type=int, default=200, help="random held-out windows rolled out after each pass, seed 0")
+ap.add_argument("--modes", type=int, default=16)
+ap.add_argument("--width", type=int, default=32)
+ap.add_argument("--layers", type=int, default=4)
+ap.add_argument("--batch", type=int, default=16, help="training samples per step")
+ap.add_argument("--lr", type=float, default=1e-3, help="peak learning rate of phase 1 (one-cycle)")
+ap.add_argument("--epochs", type=int, default=2, help="phase 1 passes of single steps")
+ap.add_argument("--rollout-epochs", type=int, default=1, help="phase 2 passes of multi-step rollouts")
+ap.add_argument("--rollout-steps", type=int, default=3)
+ap.add_argument("--rollout-lr", type=float, default=2e-4, help="phase 2 starting learning rate (cosine to zero)")
+ap.add_argument("--pool", type=int, default=128, help="windows held on the GPU to draw shuffled samples from")
+ap.add_argument("--workers", type=int, default=16, help="loader processes reading land15")
+ap.add_argument("--stats-windows", type=int, default=200, help="training windows used for normalization statistics")
+ap.add_argument("--amp", action="store_true", help="bf16 autocast")
+ap.add_argument("--log-every", type=int, default=500)
+ap.add_argument("--max-steps", type=int, default=0, help="stop after this many steps (timing / smoke tests)")
+ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+args = ap.parse_args()
+args.out.mkdir(parents=True, exist_ok=True)
+dev = args.device
+CUDA = dev.startswith("cuda")
+peak = lambda: torch.cuda.max_memory_allocated() / 2**30 if CUDA else 0.0
+torch.manual_seed(0)
+torch.backends.cuda.matmul.allow_tf32 = True; torch.backends.cudnn.allow_tf32 = True
+meta = json.load(open(args.cases_dir / "metadata.json"))
+C = completion(args.cases_dir)
+NV, NM = len(VARS), 15
+
+
+def pick(split, n):
+    names = sorted(meta["cases"][split])
+    return [names[i] for i in np.sort(np.random.default_rng(0).permutation(len(names))[:n])] if n else names
+
+
+class Windows(Dataset):
+    """One item = one window: static inputs (7, *GRID) = normalized means + height, fluct (15, 6, *GRID) / fluct scale. float16."""
+
+    def __init__(self, split, names, norm=None):
+        self.split, self.names, self.norm = split, names, norm
+
+    def __len__(self):
+        return len(self.names)
+
+    def __getitem__(self, i):
+        mean, fluct, h = read_window(case_path(args.cases_dir, self.split, self.names[i]), C)
+        static = np.concatenate([mean, np.broadcast_to(h[None, :, :, None], (1,) + GRID)], 0)
+        if self.norm is None:
+            return torch.from_numpy(static), torch.from_numpy(fluct)
+        mu, sd, fs = self.norm
+        static = (static - mu[:, None, None, None]) / sd[:, None, None, None]
+        fluct = fluct / fs[None, :, None, None, None]
+        return torch.from_numpy(static.astype(np.float16)), torch.from_numpy(fluct.astype(np.float16))
+
+
+def loader(ds, shuffle_seed=None):
+    order = None if shuffle_seed is None else torch.randperm(len(ds), generator=torch.Generator().manual_seed(shuffle_seed))
+    return DataLoader(ds, batch_size=None, sampler=order.tolist() if order is not None else None, num_workers=args.workers,
+                      pin_memory=CUDA, prefetch_factor=4 if args.workers else None, persistent_workers=False)
+
+
+# Normalization: per-channel mean/std of the static inputs, rms of each fluctuation, from --stats-windows training windows.
+train_names, test_names = pick("train", args.n_train), pick("test", args.n_test)
+t0 = time.time()
+s1 = np.zeros(7); s2 = np.zeros(7); f2 = np.zeros(NV); k = 0
+for static, fluct in loader(Windows("train", pick("train", args.stats_windows))):
+    st = static.double().numpy(); fl = fluct.double().numpy()
+    s1 += st.mean((1, 2, 3)); s2 += (st ** 2).mean((1, 2, 3)); f2 += (fl ** 2).mean((0, 2, 3, 4)); k += 1
+mu = s1 / k; sd = np.sqrt(np.maximum(s2 / k - mu ** 2, 0)); sd[sd == 0] = 1.0; fs = np.sqrt(f2 / k)
+norm = (mu.astype(np.float32), sd.astype(np.float32), fs.astype(np.float32))
+torch.save({"mu": torch.from_numpy(norm[0]), "sd": torch.from_numpy(norm[1]), "fluct_scale": torch.from_numpy(norm[2]),
+            "vars": VARS}, args.out / "norm.pt")
+print(f"normalization from {k} windows in {time.time()-t0:.0f}s", flush=True)
+for v, s in zip(VARS, fs):
+    print(f"  {v}' rms {s:.4g}", flush=True)
+
+model = build_fluct_fno(7 + NV, NV, args.modes, args.width, args.layers).to(dev)
+json.dump({"modes": args.modes, "width": args.width, "layers": args.layers, "in_channels": 7 + NV, "out_channels": NV,
+           "vars": VARS, "kind": "step"}, open(args.out / "config.json", "w"), indent=1)
+opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
+print(f"model {sum(p.numel() for p in model.parameters()):,} parameters; {len(train_names)} train windows, "
+      f"{len(test_names)} held-out windows", flush=True)
+
+
+def step(x_static, x_fluct):
+    with torch.autocast("cuda" if CUDA else "cpu", torch.bfloat16, enabled=args.amp):
+        return model(torch.cat([x_static, x_fluct], 1)).float()
+
+
+class Pool:
+    """Windows on the GPU plus the list of training units still to draw from them; a unit is (slot, start minute)."""
+
+    def __init__(self, ds, starts_fn, seed):
+        self.S = torch.empty((args.pool, 7) + GRID, dtype=torch.float16, device=dev)
+        self.F = torch.empty((args.pool, NM, NV) + GRID, dtype=torch.float16, device=dev)
+        self.free, self.left, self.units = list(range(args.pool)), [0] * args.pool, []
+        self.it, self.starts_fn, self.rng = iter(loader(ds, seed)), starts_fn, np.random.default_rng(seed)
+        self.wait = 0.0
+
+    def fill(self):
+        while self.free:
+            t = time.time()
+            try:
+                static, fluct = next(self.it)
+            except StopIteration:
+                return
+            self.wait += time.time() - t
+            s = self.free.pop()
+            self.S[s].copy_(static, non_blocking=True); self.F[s].copy_(fluct, non_blocking=True)
+            starts = self.starts_fn(self.rng)
+            self.units += [(s, r) for r in starts]; self.left[s] = len(starts)
+
+    def draw(self, n):
+        if len(self.units) < args.pool * 4:
+            self.fill()
+        if not self.units:
+            return None
+        take = self.rng.choice(len(self.units), min(n, len(self.units)), replace=False)
+        got = [self.units[i] for i in take]
+        for i in sorted(take, reverse=True):
+            self.units[i] = self.units[-1]; self.units.pop()
+        for s, _ in got:
+            self.left[s] -= 1
+            if self.left[s] == 0:
+                self.free.append(s)
+        return torch.tensor([s for s, _ in got], device=dev), torch.tensor([r for _, r in got], device=dev)
+
+
+@torch.no_grad()
+def evaluate(tag):
+    """Roll every held-out window out from the simulation's minute 1; compare in physical units."""
+    model.eval()
+    fsd = torch.from_numpy(norm[2]).to(dev)[None, None, :, None, None, None]
+    one, amp_p, amp_s, prof_err, prof_p, prof_s, keep = [], 0, 0, [], 0, 0, []
+    for static, fluct in loader(Windows("test", test_names, norm)):
+        S, F = static.to(dev).float()[None], fluct.to(dev).float()[None]          # (1, 7, ...), (1, 15, 6, ...)
+        one.append(relative_l2(step(S.expand(NM - 1, -1, -1, -1, -1), F[0, :-1]), F[0, 1:]).mean(0))
+        P = [F[:, 0]]
+        for r in range(NM - 1):
+            P.append(step(S, P[-1]))
+        P = torch.stack(P, 1) * fsd; T = F * fsd                                   # physical units
+        amp_p = amp_p + P.pow(2).mean((3, 4, 5)); amp_s = amp_s + T.pow(2).mean((3, 4, 5))
+        vp, vs = P.var(1).mean((2, 3)), T.var(1).mean((2, 3))                      # (1, 6, 51) level-mean variance
+        prof_err.append(((vp - vs).norm(dim=-1) / vs.norm(dim=-1).clamp_min(1e-30))[0]); prof_p = prof_p + vp; prof_s = prof_s + vs
+        if len(keep) < 8:
+            keep.append(torch.stack([P[0, [1, 7, 14]], T[0, [1, 7, 14]]]).half().cpu())
+    n = len(one)
+    res = {"one_step": torch.stack(one).mean(0).tolist(), "profile_error": torch.stack(prof_err).mean(0).tolist(),
+           "amplitude_by_minute": (amp_p / amp_s).sqrt()[0].tolist()}
+    np.savez(args.out / f"eval_{tag}.npz", vars=np.array(VARS), names=np.array(test_names[:len(keep)]),
+             profile_pred=(prof_p / n)[0].cpu().numpy(), profile_sim=(prof_s / n)[0].cpu().numpy(),
+             amplitude_by_minute=np.array(res["amplitude_by_minute"]), fields_min_2_8_15=torch.stack(keep).numpy())
+    model.train()
+    print(f"  held-out [{tag}] one-step error " + " ".join(f"{v}' {e:.3f}" for v, e in zip(VARS, res["one_step"])), flush=True)
+    print(f"  held-out [{tag}] variance profile error " + " ".join(f"{v}' {e:.3f}" for v, e in zip(VARS, res["profile_error"])), flush=True)
+    a = np.array(res["amplitude_by_minute"])
+    print(f"  held-out [{tag}] amplitude pred/sim at minutes 2, 8, 15: " + " ".join(
+        f"{v}' {a[1, j]:.2f}/{a[7, j]:.2f}/{a[14, j]:.2f}" for j, v in enumerate(VARS)), flush=True)
+    return res
+
+
+def run_phase(name, epochs, k, starts_fn, sched_fn, log, total_steps, step0):
+    ds = Windows("train", train_names, norm)
+    g = step0
+    for ep in range(epochs):
+        pool, t0, tl, n_loss, last = Pool(ds, starts_fn, seed=1000 * (step0 + 1) + ep), time.time(), 0.0, 0, time.time()
+        while True:
+            got = pool.draw(args.batch)
+            if got is None:
+                break
+            slot, r = got
+            x, loss = pool.F[slot, r].float(), 0.0
+            for j in range(1, k + 1):
+                x = step(pool.S[slot].float(), x)
+                loss = loss + relative_l2(x, pool.F[slot, r + j].float()).mean() / k
+            opt.zero_grad(set_to_none=True); loss.backward(); opt.step(); sched_fn(g)
+            tl += loss.detach(); n_loss += 1; g += 1
+            if g % args.log_every == 0:
+                el = time.time() - last; last = time.time()
+                eta = (total_steps - g) * el / args.log_every
+                print(f"{name} pass {ep+1}/{epochs} step {g}/{total_steps} loss {(tl/n_loss).item():.4f} "
+                      f"{1000*el/args.log_every:.0f} ms/step data-wait {100*pool.wait/max(time.time()-t0,1e-9):.0f}% "
+                      f"eta {eta/60:.0f} min peak-mem {peak():.1f} GiB", flush=True)
+            if args.max_steps and g >= args.max_steps:
+                print(f"max-steps reached: {1000*(time.time()-t0)/max(g-step0,1):.0f} ms/step, peak GPU memory "
+                      f"{peak():.1f} GiB, data-wait {100*pool.wait/(time.time()-t0):.0f}%", flush=True)
+                return g, True
+        torch.save(model.state_dict(), args.out / "model.pt")
+        log.append({"phase": name, "pass": ep + 1, "step": g, "train_loss": (tl / max(n_loss, 1)).item(),
+                    "minutes": (time.time() - t0) / 60, **evaluate(f"{name}{ep+1}")})
+        json.dump({"args": {k_: str(v) for k_, v in vars(args).items()}, "log": log}, open(args.out / "log.json", "w"), indent=1)
+    return g, False
+
+
+log = []
+n_tr, kr = len(train_names), args.rollout_steps
+single = lambda rng: list(range(NM - 1))                                           # minute r -> r + 1, r = 0..13
+chunks = lambda rng: list(range(int(rng.integers(kr)), NM - kr, kr))              # non-overlapping k-step chunks
+steps1 = args.epochs * math.ceil(n_tr * (NM - 1) / args.batch)
+steps2 = args.rollout_epochs * math.ceil(n_tr * ((NM - 1) // kr) / args.batch)
+sched1 = torch.optim.lr_scheduler.OneCycleLR(opt, args.lr, total_steps=max(steps1, 1) + 1)
+g, stop = run_phase("single", args.epochs, 1, single, lambda g: sched1.step(), log, steps1 + steps2, 0)
+if not stop and args.rollout_epochs:
+    for pg in opt.param_groups:
+        pg["lr"] = args.rollout_lr
+    cos = lambda g: [pg.__setitem__("lr", args.rollout_lr * 0.5 * (1 + math.cos(math.pi * min(g - steps1, steps2) / steps2)))
+                     for pg in opt.param_groups]
+    run_phase(f"rollout{kr}", args.rollout_epochs, kr, chunks, cos, log, steps1 + steps2, g)
+print("done", flush=True)
