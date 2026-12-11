@@ -1,4 +1,8 @@
-"""Train the fluctuation-branch FNO to step the fluctuations forward one minute, from land15 cases read directly (no extracted set).
+"""Train the fluctuation-branch FNO on per-minute fluctuations, from land15 cases read directly (no extracted set).
+
+--inputs mean    : input = window means of u, v, w, theta, rho_d, p' + ground height (7 channels); one sample per snapshot,
+                   target = u', v', w', theta', rho_d', p' at that minute. Evaluation compares the prediction with every minute.
+--inputs previous: the stepping model below.
 
 Input  : window means of u, v, w, theta, rho_d, p' + ground height + the six fluctuations at minute r (13 channels).
 Output : u', v', w', theta', rho_d', p' at minute r + 1.
@@ -20,6 +24,8 @@ from wrf_pinn.models.fluct_fno import build_fluct_fno, relative_l2
 ap = argparse.ArgumentParser()
 ap.add_argument("--cases-dir", type=Path, required=True, help="land15_8var root (metadata.json, train/, test/)")
 ap.add_argument("--out", type=Path, required=True)
+ap.add_argument("--inputs", choices=("previous", "mean"), default="previous",
+                help="previous: means + height + fluctuations at minute r -> minute r+1; mean: means + height -> fluctuations at a minute")
 ap.add_argument("--n-train", type=int, default=0, help="random training windows, seed 0 (0 = all)")
 ap.add_argument("--n-test", type=int, default=200, help="random held-out windows rolled out after each pass, seed 0")
 ap.add_argument("--modes", type=int, default=16)
@@ -96,17 +102,19 @@ print(f"normalization from {k} windows in {time.time()-t0:.0f}s", flush=True)
 for v, s in zip(VARS, fs):
     print(f"  {v}' rms {s:.4g}", flush=True)
 
-model = build_fluct_fno(7 + NV, NV, args.modes, args.width, args.layers).to(dev)
-json.dump({"modes": args.modes, "width": args.width, "layers": args.layers, "in_channels": 7 + NV, "out_channels": NV,
-           "vars": VARS, "kind": "step"}, open(args.out / "config.json", "w"), indent=1)
+PREV = args.inputs == "previous"
+n_in = 7 + NV if PREV else 7
+model = build_fluct_fno(n_in, NV, args.modes, args.width, args.layers).to(dev)
+json.dump({"modes": args.modes, "width": args.width, "layers": args.layers, "in_channels": n_in, "out_channels": NV,
+           "vars": VARS, "kind": "step" if PREV else "mean", "inputs": args.inputs}, open(args.out / "config.json", "w"), indent=1)
 opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
 print(f"model {sum(p.numel() for p in model.parameters()):,} parameters; {len(train_names)} train windows, "
       f"{len(test_names)} held-out windows", flush=True)
 
 
-def step(x_static, x_fluct):
+def step(x_static, x_fluct=None):
     with torch.autocast("cuda" if CUDA else "cpu", torch.bfloat16, enabled=args.amp):
-        return model(torch.cat([x_static, x_fluct], 1)).float()
+        return model(torch.cat([x_static, x_fluct], 1) if PREV else x_static).float()
 
 
 class Pool:
@@ -156,11 +164,15 @@ def evaluate(tag):
     one, amp_p, amp_s, prof_err, prof_p, prof_s, keep = [], 0, 0, [], 0, 0, []
     for static, fluct in loader(Windows("test", test_names, norm)):
         S, F = static.to(dev).float()[None], fluct.to(dev).float()[None]          # (1, 7, ...), (1, 15, 6, ...)
-        one.append(relative_l2(step(S.expand(NM - 1, -1, -1, -1, -1), F[0, :-1]), F[0, 1:]).mean(0))
-        P = [F[:, 0]]
-        for r in range(NM - 1):
-            P.append(step(S, P[-1]))
-        P = torch.stack(P, 1) * fsd; T = F * fsd                                   # physical units
+        if PREV:
+            one.append(relative_l2(step(S.expand(NM - 1, -1, -1, -1, -1), F[0, :-1]), F[0, 1:]).mean(0))
+            P = [F[:, 0]]
+            for r in range(NM - 1):
+                P.append(step(S, P[-1]))
+            P = torch.stack(P, 1)
+        else:                                                                  # same prediction for every minute
+            p = step(S); one.append(relative_l2(p.expand(NM, -1, -1, -1, -1), F[0]).mean(0)); P = p[:, None].expand(-1, NM, -1, -1, -1, -1)
+        P = P * fsd; T = F * fsd                                   # physical units
         amp_p = amp_p + P.pow(2).mean((3, 4, 5)); amp_s = amp_s + T.pow(2).mean((3, 4, 5))
         vp, vs = P.var(1).mean((2, 3)), T.var(1).mean((2, 3))                      # (1, 6, 51) level-mean variance
         prof_err.append(((vp - vs).norm(dim=-1) / vs.norm(dim=-1).clamp_min(1e-30))[0]); prof_p = prof_p + vp; prof_s = prof_s + vs
@@ -173,7 +185,7 @@ def evaluate(tag):
              profile_pred=(prof_p / n)[0].cpu().numpy(), profile_sim=(prof_s / n)[0].cpu().numpy(),
              amplitude_by_minute=np.array(res["amplitude_by_minute"]), fields_min_2_8_15=torch.stack(keep).numpy())
     model.train()
-    print(f"  held-out [{tag}] one-step error " + " ".join(f"{v}' {e:.3f}" for v, e in zip(VARS, res["one_step"])), flush=True)
+    print(f"  held-out [{tag}] {'one-step' if PREV else 'per-minute'} error " + " ".join(f"{v}' {e:.3f}" for v, e in zip(VARS, res["one_step"])), flush=True)
     print(f"  held-out [{tag}] variance profile error " + " ".join(f"{v}' {e:.3f}" for v, e in zip(VARS, res["profile_error"])), flush=True)
     a = np.array(res["amplitude_by_minute"])
     print(f"  held-out [{tag}] amplitude pred/sim at minutes 2, 8, 15: " + " ".join(
@@ -191,10 +203,13 @@ def run_phase(name, epochs, k, starts_fn, sched_fn, log, total_steps, step0):
             if got is None:
                 break
             slot, r = got
-            x, loss = pool.F[slot, r].float(), 0.0
-            for j in range(1, k + 1):
-                x = step(pool.S[slot].float(), x)
-                loss = loss + relative_l2(x, pool.F[slot, r + j].float()).mean() / k
+            if PREV:
+                x, loss = pool.F[slot, r].float(), 0.0
+                for j in range(1, k + 1):
+                    x = step(pool.S[slot].float(), x)
+                    loss = loss + relative_l2(x, pool.F[slot, r + j].float()).mean() / k
+            else:
+                loss = relative_l2(step(pool.S[slot].float()), pool.F[slot, r].float()).mean()
             opt.zero_grad(set_to_none=True); loss.backward(); opt.step(); sched_fn(g)
             tl += loss.detach(); n_loss += 1; g += 1
             if g % args.log_every == 0:
@@ -216,13 +231,13 @@ def run_phase(name, epochs, k, starts_fn, sched_fn, log, total_steps, step0):
 
 log = []
 n_tr, kr = len(train_names), args.rollout_steps
-single = lambda rng: list(range(NM - 1))                                           # minute r -> r + 1, r = 0..13
+single = (lambda rng: list(range(NM - 1))) if PREV else (lambda rng: list(range(NM)))   # r -> r + 1, or every minute r
 chunks = lambda rng: list(range(int(rng.integers(kr)), NM - kr, kr))              # non-overlapping k-step chunks
-steps1 = args.epochs * math.ceil(n_tr * (NM - 1) / args.batch)
-steps2 = args.rollout_epochs * math.ceil(n_tr * ((NM - 1) // kr) / args.batch)
+steps1 = args.epochs * math.ceil(n_tr * (NM - 1 if PREV else NM) / args.batch)
+steps2 = args.rollout_epochs * math.ceil(n_tr * ((NM - 1) // kr) / args.batch) if PREV else 0
 sched1 = torch.optim.lr_scheduler.OneCycleLR(opt, args.lr, total_steps=max(steps1, 1) + 1)
 g, stop = run_phase("single", args.epochs, 1, single, lambda g: sched1.step(), log, steps1 + steps2, 0)
-if not stop and args.rollout_epochs:
+if not stop and args.rollout_epochs and PREV:
     for pg in opt.param_groups:
         pg["lr"] = args.rollout_lr
     cos = lambda g: [pg.__setitem__("lr", args.rollout_lr * 0.5 * (1 + math.cos(math.pi * min(g - steps1, steps2) / steps2)))
