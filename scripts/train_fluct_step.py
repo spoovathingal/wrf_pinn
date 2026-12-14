@@ -18,8 +18,10 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from wrf_pinn.data.fluct_minutes import GRID, VARS, case_path, completion, read_window
+from wrf_pinn.data.fluct_minutes import GRID, VARS, case_path, completion, read_window, read_window_tke
 from wrf_pinn.models.fluct_fno import build_fluct_fno, relative_l2
+from wrf_pinn.physics.grid_ops import TileGrid
+from wrf_pinn.physics.residuals_tke import tke_loss, tke_terms
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--cases-dir", type=Path, required=True, help="land15_8var root (metadata.json, train/, test/)")
@@ -44,6 +46,16 @@ ap.add_argument("--amp", action="store_true", help="bf16 autocast")
 ap.add_argument("--log-every", type=int, default=500)
 ap.add_argument("--max-steps", type=int, default=0, help="stop after this many steps (timing / smoke tests)")
 ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+ap.add_argument("--init", type=Path, default=None, help="start from this run folder's model.pt, norm.pt and config.json")
+ap.add_argument("--tke-steps", type=int, default=0, help="phase 3 optimizer steps: 14-minute rollouts with TKE + data loss (0 = off)")
+ap.add_argument("--tke-batch", type=int, default=2, help="windows per phase 3 step")
+ap.add_argument("--tke-weight", type=float, default=1.0, help="weight of the TKE residual loss")
+ap.add_argument("--tke-data-weight", type=float, default=1.0, help="weight of the rollout data loss in phase 3")
+ap.add_argument("--tke-lr", type=float, default=1e-4, help="phase 3 learning rate (constant)")
+ap.add_argument("--tke-scale", type=Path, default=None, help="tke_budget.npz from scripts/check_tke_budget.py (per-level scale)")
+ap.add_argument("--tke-level-mean", action="store_true", help="residual averaged over each level before squaring")
+ap.add_argument("--tke-checkpoint-every", type=int, default=200, help="phase 3 steps between model.pt saves and held-out rollouts")
+ap.add_argument("--tke-grad-ckpt", action="store_true", help="activation checkpointing in the rollout (less memory, slower)")
 args = ap.parse_args()
 args.out.mkdir(parents=True, exist_ok=True)
 dev = args.device
@@ -90,12 +102,18 @@ def loader(ds, shuffle_seed=None):
 # Normalization: per-channel mean/std of the static inputs, rms of each fluctuation, from --stats-windows training windows.
 train_names, test_names = pick("train", args.n_train), pick("test", args.n_test)
 t0 = time.time()
-s1 = np.zeros(7); s2 = np.zeros(7); f2 = np.zeros(NV); k = 0
-for static, fluct in loader(Windows("train", pick("train", args.stats_windows))):
-    st = static.double().numpy(); fl = fluct.double().numpy()
-    s1 += st.mean((1, 2, 3)); s2 += (st ** 2).mean((1, 2, 3)); f2 += (fl ** 2).mean((0, 2, 3, 4)); k += 1
-mu = s1 / k; sd = np.sqrt(np.maximum(s2 / k - mu ** 2, 0)); sd[sd == 0] = 1.0; fs = np.sqrt(f2 / k)
-norm = (mu.astype(np.float32), sd.astype(np.float32), fs.astype(np.float32))
+if args.init:                                                    # reuse the earlier run's normalization and model size
+    nz = torch.load(args.init / "norm.pt")
+    norm, k, fs = (nz["mu"].numpy(), nz["sd"].numpy(), nz["fluct_scale"].numpy()), 0, nz["fluct_scale"].numpy()
+    cfg0 = json.load(open(args.init / "config.json"))
+    args.modes, args.width, args.layers = cfg0["modes"], cfg0["width"], cfg0["layers"]
+else:
+    s1 = np.zeros(7); s2 = np.zeros(7); f2 = np.zeros(NV); k = 0
+    for static, fluct in loader(Windows("train", pick("train", args.stats_windows))):
+        st = static.double().numpy(); fl = fluct.double().numpy()
+        s1 += st.mean((1, 2, 3)); s2 += (st ** 2).mean((1, 2, 3)); f2 += (fl ** 2).mean((0, 2, 3, 4)); k += 1
+    mu = s1 / k; sd = np.sqrt(np.maximum(s2 / k - mu ** 2, 0)); sd[sd == 0] = 1.0; fs = np.sqrt(f2 / k)
+    norm = (mu.astype(np.float32), sd.astype(np.float32), fs.astype(np.float32))
 torch.save({"mu": torch.from_numpy(norm[0]), "sd": torch.from_numpy(norm[1]), "fluct_scale": torch.from_numpy(norm[2]),
             "vars": VARS}, args.out / "norm.pt")
 print(f"normalization from {k} windows in {time.time()-t0:.0f}s", flush=True)
@@ -105,6 +123,8 @@ for v, s in zip(VARS, fs):
 PREV = args.inputs == "previous"
 n_in = 7 + NV if PREV else 7
 model = build_fluct_fno(n_in, NV, args.modes, args.width, args.layers).to(dev)
+if args.init:
+    model.load_state_dict(torch.load(args.init / "model.pt", map_location=dev, weights_only=False))
 json.dump({"modes": args.modes, "width": args.width, "layers": args.layers, "in_channels": n_in, "out_channels": NV,
            "vars": VARS, "kind": "step" if PREV else "mean", "inputs": args.inputs}, open(args.out / "config.json", "w"), indent=1)
 opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=1e-4)
@@ -228,6 +248,60 @@ def run_phase(name, epochs, k, starts_fn, sched_fn, log, total_steps, step0):
         json.dump({"args": {k_: str(v) for k_, v in vars(args).items()}, "log": log}, open(args.out / "log.json", "w"), indent=1)
     return g, False
 
+class TKEWindows(Windows):
+    """Windows plus what the TKE residual needs (physical, float32): mean (6, *GRID), height (32, 32),
+    window mean of e_sgs^1.5 (*GRID), z* levels (51,). Static inputs and fluctuations normalized as in Windows."""
+
+    def __getitem__(self, i):
+        path = case_path(args.cases_dir, self.split, self.names[i])
+        mean, fluct, h = read_window(path, C)
+        e32, zs = read_window_tke(path, C)
+        mu, sd, fs = self.norm
+        static = np.concatenate([mean, np.broadcast_to(h[None, :, :, None], (1,) + GRID)], 0)
+        static = (static - mu[:, None, None, None]) / sd[:, None, None, None]
+        fluct = fluct / fs[None, :, None, None, None]
+        return tuple(torch.from_numpy(np.ascontiguousarray(a, dtype=np.float32)) for a in (static, fluct, mean, h, e32, zs))
+
+
+def run_tke(log):
+    """Phase 3: each step rolls --tke-batch random training windows out from the simulation's minute 1 (14 steps,
+    predictions fed back), then loss = data weight * rollout data loss + TKE weight * TKE residual loss (no pressure)."""
+    if not PREV:
+        raise SystemExit("phase 3 needs --inputs previous")
+    ds = TKEWindows("train", train_names, norm)
+    draws = torch.utils.data.RandomSampler(ds, replacement=True, num_samples=args.tke_steps * args.tke_batch,
+                                           generator=torch.Generator().manual_seed(7))
+    dl = DataLoader(ds, batch_size=args.tke_batch, sampler=draws, num_workers=args.workers, pin_memory=CUDA,
+                    prefetch_factor=4 if args.workers else None)
+    zt = float(C["terrain_top_height"])
+    fsd = torch.from_numpy(norm[2]).to(dev)[None, None, :, None, None, None]
+    scale = torch.from_numpy(np.load(args.tke_scale)["scale"]).float().to(dev) if args.tke_scale else None
+    for pg in opt.param_groups:
+        pg["lr"] = args.tke_lr
+    t0, last, sums = time.time(), time.time(), torch.zeros(2, device=dev)
+    for s, (S, F, M, H, E, Z) in enumerate(dl, 1):
+        S, F, M, H, E = (a.to(dev, non_blocking=True) for a in (S, F, M, H, E))
+        x, preds, data = F[:, 0], [F[:, 0]], 0.0
+        for r in range(NM - 1):                                    # free rollout: minute r prediction -> minute r + 1
+            x = torch.utils.checkpoint.checkpoint(step, S, x, use_reentrant=False) if args.tke_grad_ckpt else step(S, x)
+            preds.append(x)
+            data = data + relative_l2(x, F[:, r + 1]).mean() / (NM - 1)
+        terms = tke_terms(torch.stack(preds, 1) * fsd, M, E, H, TileGrid(H, Z[0].to(dev), zt), pressure=False)
+        tke = tke_loss(terms["residual"], scale, level_mean=args.tke_level_mean)
+        loss = args.tke_data_weight * data + args.tke_weight * tke
+        opt.zero_grad(set_to_none=True); loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step()
+        sums += torch.stack([data.detach(), tke.detach()])
+        if s % args.log_every == 0:
+            el = time.time() - last; last = time.time()
+            print(f"tke step {s}/{args.tke_steps} data {sums[0].item()/args.log_every:.4f} tke {sums[1].item()/args.log_every:.4g} "
+                  f"{1000*el/args.log_every:.0f} ms/step peak-mem {peak():.1f} GiB", flush=True)
+            sums.zero_()
+        if s % args.tke_checkpoint_every == 0 or s == args.tke_steps:
+            torch.save(model.state_dict(), args.out / "model.pt")
+            log.append({"phase": "tke", "step": s, "data_loss": data.item(), "tke_loss": tke.item(),
+                        "minutes": (time.time() - t0) / 60, **evaluate(f"tke{s}")})
+            json.dump({"args": {k_: str(v) for k_, v in vars(args).items()}, "log": log}, open(args.out / "log.json", "w"), indent=1)
 
 log = []
 n_tr, kr = len(train_names), args.rollout_steps
@@ -243,4 +317,6 @@ if not stop and args.rollout_epochs and PREV:
     cos = lambda g: [pg.__setitem__("lr", args.rollout_lr * 0.5 * (1 + math.cos(math.pi * min(g - steps1, steps2) / steps2)))
                      for pg in opt.param_groups]
     run_phase(f"rollout{kr}", args.rollout_epochs, kr, chunks, cos, log, steps1 + steps2, g)
+if not stop and args.tke_steps:
+    run_tke(log)
 print("done", flush=True)

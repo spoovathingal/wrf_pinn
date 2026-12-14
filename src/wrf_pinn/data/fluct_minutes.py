@@ -54,3 +54,17 @@ def read_window(path, c: dict):
     mean = np.zeros((6,) + GRID, np.float32); mean[:, ix, iy, iz] = m.T
     fluct = np.zeros((len(f), 6) + GRID, np.float32); fluct[:, :, ix, iy, iz] = (f - m).transpose(0, 2, 1)
     return mean, fluct, height.astype(np.float32)
+
+def read_window_tke(path, c: dict):
+    """One case -> extra fields for the TKE residual, float32:
+    e_sgs_32 (32, 32, 51): window mean of e_sgs**1.5 over the 15 snapshots (m^3/s^3), raised to 1.5 per snapshot before
+    averaging (<e^1.5> is not <e>^1.5); zstar (51,): terrain-following level heights z* (m), the same at every column."""
+    a = read_arrays(path, ("targets", "initial_coords"))
+    ic = a["initial_coords"]
+    n = len(ic)
+    e = a["targets"].reshape(-1, n, N_STORED)[..., 6].astype(np.float64) * c["state_scale"][6] + c["state_offset"][6]
+    xyz = ic[:, :3].astype(np.float64) * c["coord_scale"][:3] + c["coord_offset"][:3]   # grid x, grid y, z* (m)
+    ix, iy, iz = (np.unique(xyz[:, k], return_inverse=True)[1] for k in range(3))
+    e32 = np.zeros(GRID, np.float32)
+    e32[ix, iy, iz] = (np.clip(e, 0.0, None) ** 1.5).mean(0)
+    return e32, np.unique(xyz[:, 2]).astype(np.float32)
