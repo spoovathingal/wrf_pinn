@@ -27,7 +27,8 @@ from wrf_pinn.models.conditional import (
 from wrf_pinn.training.train_conditional import (
     PDE_RAW_NAMES, ConditionalTrainConfig, train_conditional,
 )
-
+from wrf_pinn.training.losses import PDEResidualScales
+from wrf_pinn.data.mean_case import read_mean_case
 log = logging.getLogger("train_conditional_lcc")
 # Physical-altitude normalization for the network, in metres; not a ceiling.
 MODEL_Z_SCALE_METRES = 3000.0
@@ -194,7 +195,16 @@ def main() -> int:
                     help="end early at this step; the lr schedule still spans --epochs")
     ap.add_argument("--terrain-input", action="store_true",
                     help="the latent also reads each subdomain's ground height map (--latent raw or encoder)")
+    ap.add_argument("--mean-physics", action="store_true",
+                    help="15-minute mean equations as the PDE and surface losses (data.mean_case); "
+                         "implies --initial-from-targets --time-mean and turns the initial-condition loss off")
+    ap.add_argument("--mean-scales", type=Path, default=None,
+                    help="mean_scales.json from scripts/check_mean_budget.py (mean residual scales)")
     args = ap.parse_args()
+    if args.mean_physics:
+        if args.predict_change or args.latent == "pod":
+            ap.error("--mean-physics needs --latent raw or encoder, and no --predict-change")
+        args.initial_from_targets = args.time_mean = True
 
     if min(args.epochs, args.batch_cases, args.log_every, args.checkpoint_every) < 1:
         ap.error(
@@ -316,7 +326,15 @@ def main() -> int:
             time_mean=args.time_mean,
             collocation=args.collocation, n_collocation=args.n_collocation,
             pde_equations=tuple(args.pde_equations),
+            mean_physics=args.mean_physics, weight_initial=0.0 if args.mean_physics else 1.0,
         )
+
+        if args.mean_scales is not None:
+            scales = json.loads(args.mean_scales.read_text())
+            cfg = replace(cfg, pde_residual_scales=PDEResidualScales(**scales["pde"]), **scales["surface"])
+            log.info("mean residual scales from %s: %s", args.mean_scales, scales)
+        if args.mean_physics:   # resident cases and the test score read mean cases too
+            read = lambda p: read_mean_case(p, cfg)
 
         log.info(
             "geometry: FE terrain-following; H=%.6f m;  first reference z=%.9f m; "

@@ -42,6 +42,7 @@ class ConditionalCase:
     target_mask: object         # (n_pts, n_state): 1 where measured
     times: object               # (n_times,): window snapshot times
     initial_raw: object = None  # (n_state, nz, nx*ny): exact initial field (--keep-raw cases)
+    mean_fields: object = None  # --mean-physics: FE parts of the mean equations (data.mean_case)
     state_vars: tuple[str, ...] = STATE_VARS
     coord_names: tuple[str, ...] = COORD_NAMES
     face_names: tuple[str, ...] = FACE_NAMES
@@ -76,6 +77,7 @@ class ConditionalCase:
             target_mask=t(self.target_mask),
             times=t(self.times),
             initial_raw=None if self.initial_raw is None else t(self.initial_raw),
+            mean_fields=None if self.mean_fields is None else {k: t(v) for k, v in self.mean_fields.items()},
             state_vars=self.state_vars,
             coord_names=self.coord_names,
             face_names=self.face_names,

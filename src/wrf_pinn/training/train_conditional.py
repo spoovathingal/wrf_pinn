@@ -33,6 +33,8 @@ from wrf_pinn.models.conditional import (
 from wrf_pinn.training.provenance import run_manifest, write_event
 from wrf_pinn.training.losses import PDEResidualScales
 from wrf_pinn.physics.grid_geometry import sgs_filter_width, terrain_height_jet
+from wrf_pinn.data.mean_case import read_mean_case
+from wrf_pinn.training.mean_losses import empty_mean, stack_mean, mean_pde_loss, mean_surface_loss
 #: the losses of the conditional PINN, in order (data_gradient and spectral only when their weight is set).
 LOSS_NAMES: tuple[str, ...] = ("data", "initial", "flow_boundary", "pde", "surface", "data_gradient", "spectral")
 PDE_RAW_NAMES = ("mass", "x_momentum", "y_momentum", "z_momentum",
@@ -148,6 +150,9 @@ class ConditionalTrainConfig:
     initial_from_targets: bool = False
     #: time_mean: train on each window's time mean (read_conditional_case); needs initial_from_targets.
     time_mean: bool = False
+    #: mean_physics: cases from data.mean_case.read_mean_case, and the mean-equation PDE and
+    #: surface losses (training.mean_losses) in place of the instantaneous ones.
+    mean_physics: bool = False
     latent: str = "pod"
     #: predict the change from the initial field: state = initial + (t - t0)/T * network.
     #: The initial field and its derivatives come from each case's ini_raw on the grid,
@@ -238,6 +243,9 @@ class CaseBatch:
     surface_node: torch.Tensor
     t0: torch.Tensor
     span: torch.Tensor
+    # mean_physics only (empty otherwise): see training.mean_losses
+    mean_nodes: torch.Tensor
+    mean_surface: torch.Tensor
 
     @property
     def k(self) -> int:
@@ -542,7 +550,7 @@ def stack_cases(cases: list[ConditionalCase], cfg: ConditionalTrainConfig) -> Ca
                       node_sizes=none.long(), interior_node=none.long(), initial_node=none.long(),
                       boundary_node=none.long(), surface_node=none.long(), t0=none, span=none)
     return CaseBatch(
-        **change,
+        **change, **(stack_mean(cases, cfg) if cfg.mean_physics else empty_mean()),
         z=torch.stack([c.z for c in cases]),
         interior=cat(interior),
         targets=cat([c.targets for c in cases]), target_mask=cat([c.target_mask for c in cases]),
@@ -888,7 +896,10 @@ def _batch_losses(model: nn.Module, b: CaseBatch, cfg: "ConditionalTrainConfig",
     else:
         spectral = zero
 
-    if cfg.weight_pde != 0.0:
+    if cfg.weight_pde != 0.0 and cfg.mean_physics:
+        with record_function("loss/pde"):
+            pde = mean_pde_loss(model, b, cfg, scaling, fns, raw_mse=raw_mse)
+    elif cfg.weight_pde != 0.0:
         with record_function("loss/pde"):
             u = unit_coll if unit_coll is not None else torch.rand(
                 (k, cfg.n_collocation, b.box_lo.shape[1]), device=pred.device, dtype=pred.dtype)
@@ -909,7 +920,10 @@ def _batch_losses(model: nn.Module, b: CaseBatch, cfg: "ConditionalTrainConfig",
     else:
         pde = zero
 
-    if cfg.weight_surface != 0.0:
+    if cfg.weight_surface != 0.0 and cfg.mean_physics:
+        with record_function("loss/surface"):
+            surface = mean_surface_loss(model, b, cfg, scaling, fns, raw_mse=raw_mse)
+    elif cfg.weight_surface != 0.0:
         with record_function("loss/surface"):
             surface = _surface_loss(model, b, cfg, scaling, fns, raw_mse=raw_mse)
     else:
@@ -1023,22 +1037,23 @@ def _average_across_processes(params: list[nn.Parameter], losses: torch.Tensor,
         offset += n
     return flat[offset:].view_as(losses)
 
+def _read_case(path: "str | Path", config: ConditionalTrainConfig) -> ConditionalCase:
+    """One case from disk: data.mean_case.read_mean_case with mean_physics, else read_conditional_case."""
+    if config.mean_physics:
+        return read_mean_case(path, config)
+    return read_conditional_case(path, config.latent, config.initial_from_targets, config.time_mean)
 
 class _CaseFiles(torch.utils.data.Dataset):
     """One case per index, read in a DataLoader worker process."""
 
-    def __init__(self, paths: "list[str | Path]", latent: str = "pod",
-                 initial_from_targets: bool = False, time_mean: bool = False) -> None:
-        self.paths, self.latent = list(paths), latent
-        self.initial_from_targets, self.time_mean = initial_from_targets, time_mean
+    def __init__(self, paths: "list[str | Path]", config: ConditionalTrainConfig) -> None:
+        self.paths, self.config = list(paths), config
 
     def __len__(self) -> int:
         return len(self.paths)
 
     def __getitem__(self, i: int) -> ConditionalCase:
-        return read_conditional_case(self.paths[i], self.latent, self.initial_from_targets,
-                                     self.time_mean).as_torch(device="cpu")
-
+        return _read_case(self.paths[i], self.config).as_torch(device="cpu")
 
 class _StepDraws(torch.utils.data.Sampler):
     """Each step's case indices, drawn exactly as the in-process path draws them."""
@@ -1144,8 +1159,7 @@ def train_conditional(
     def host_batch(idx: list[int]) -> list[CaseBatch]:
         """Build a step's passes on the host (runs on the prefetch thread)."""
         if case_paths is not None:
-            load = lambda i: read_conditional_case(case_paths[i], config.latent, config.initial_from_targets,
-                                                   config.time_mean).as_torch(device="cpu")
+            load = lambda i: _read_case(case_paths[i], config).as_torch(device="cpu")
             picked = list(readers.map(load, idx))
         else:
             picked = [cases[i] for i in idx]
@@ -1174,9 +1188,7 @@ def train_conditional(
     draw = lambda: torch.randperm(n_cases, generator=rng)[:k].tolist()
     fixed_grid = None
     if config.collocation in ("fixed-grid", "grid"):
-        first = (read_conditional_case(case_paths[0], config.latent, config.initial_from_targets,
-                                       config.time_mean)
-                 if case_paths is not None else cases[0])
+        first = _read_case(case_paths[0], config) if case_paths is not None else cases[0]
         fixed_grid = ([a.to(device) for a in grid_unit_axes(first)] if config.collocation == "grid"
                       else grid_unit_points(first, config.n_collocation, config.seed).to(device))
         if rank == 0 and config.collocation == "grid":
@@ -1198,7 +1210,7 @@ def train_conditional(
     n_steps = last - start_epoch + 1
     if case_paths is not None and config.loader_workers > 0:
         loader = torch.utils.data.DataLoader(
-            _CaseFiles(case_paths, config.latent, config.initial_from_targets, config.time_mean), batch_sampler=_StepDraws(n_cases, k, config.seed + rank, n_steps),
+            _CaseFiles(case_paths, config), batch_sampler=_StepDraws(n_cases, k, config.seed + rank, n_steps),
             num_workers=config.loader_workers, collate_fn=partial(_collate_passes, per_pass=per_pass, cfg=config),
             pin_memory=cuda, prefetch_factor=2, persistent_workers=False)
         batches = iter(loader)
