@@ -25,8 +25,7 @@ from wrf_pinn.physics.grid_ops import TileGrid, interior_mask
 
 C_EPS = 0.93                                              # dissipation coefficient (slide 13)
 U, V, W, THETA, RHO, P = range(6)                         # channels of fluct and mean (fluct_minutes.VARS)
-TERMS = ("advection", "buoyancy", "shear", "transport", "pressure", "dissipation", "residual")
-
+TERMS = ("storage", "advection", "buoyancy", "shear", "transport", "pressure", "dissipation", "residual")
 
 def window_moments(fluct):
     """Window averages of fluctuation products, fluct (n, 15, 6, ...):
@@ -50,7 +49,7 @@ def filter_width(grid: TileGrid, height, physics: PhysicsConfig = PhysicsConfig(
 
 
 def tke_terms(fluct, mean, e_sgs_32, height, grid: TileGrid, physics: PhysicsConfig = PhysicsConfig(), delta=None,
-              pressure: bool = True):
+              pressure: bool = True, equation: str = "full"):
     """Every budget term and the residual, each (n, nx, ny, nz) in m^2/s^3 (keys: TERMS). Computed in float32.
     pressure=False leaves pressure transport out of the residual (it is still returned, for logging)."""
     fluct, mean, e_sgs_32 = fluct.float(), mean.float(), e_sgs_32.float()
@@ -63,11 +62,32 @@ def tke_terms(fluct, mean, e_sgs_32, height, grid: TileGrid, physics: PhysicsCon
          "pressure": -sum(d[j](m["u_p"][:, j]) for j in range(3)) / mean[:, RHO]}
     delta = filter_width(grid, height, physics) if delta is None else delta
     t["dissipation"] = C_EPS * e_sgs_32 / delta
-    t["residual"] = t["advection"] - (t["buoyancy"] + t["shear"] + t["transport"] - t["dissipation"])
-    if pressure:
-        t["residual"] = t["residual"] - t["pressure"]
+    t["storage"] = torch.zeros_like(t["advection"])
+    t["residual"] = tke_residual(t, equation, pressure)
     return t
 
+def tke_residual(t: dict, equation: str = "full", pressure: bool = True):
+    """Residual from the terms of tke_terms / pair_terms. full: storage + advection - (buoyancy + shear + transport
+    [+ pressure] - dissipation); reduced: storage + advection + dissipation."""
+    r = t["storage"] + t["advection"] + t["dissipation"]
+    if equation == "full":
+        return r - (t["buoyancy"] + t["shear"] + t["transport"] + (t["pressure"] if pressure else 0.0))
+    if equation != "reduced":
+        raise ValueError(f"equation must be 'full' or 'reduced', not {equation!r}")
+    return r
+
+def pair_terms(fluct, mean, e_sgs_32, height, grid: TileGrid, physics: PhysicsConfig = PhysicsConfig(), delta=None,
+               pressure: bool = True, equation: str = "full", dt: float = 900.0):
+    """Terms for consecutive windows of the same tiles: the first half of the batch is window k of each tile, the second
+    half window k + 1 (inputs as in tke_terms, batch 2n; grid built from the 2n heights). Every term is the average of
+    the two windows, storage = (<e>_k+1 - <e>_k) / dt, so all terms sit at the boundary between the windows; (n, ...)."""
+    t = tke_terms(fluct, mean, e_sgs_32, height, grid, physics, delta, pressure, equation)
+    n = fluct.shape[0] // 2
+    out = {k: 0.5 * (v[:n] + v[n:]) for k, v in t.items() if k not in ("storage", "residual")}
+    e = window_moments(fluct.float())["e"]
+    out["storage"] = (e[n:] - e[:n]) / dt
+    out["residual"] = tke_residual(out, equation, pressure)
+    return out
 
 def tke_loss(residual, scale=None, mask=None, level_mean: bool = False):
     """Mean square of residual / scale over the masked cells. residual (n, nx, ny, nz); scale: per-level (nz,) tensor

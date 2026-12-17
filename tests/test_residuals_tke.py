@@ -8,8 +8,8 @@ import torch
 
 from wrf_pinn.config.physics import PhysicsConfig
 from wrf_pinn.physics.grid_ops import TileGrid
-from wrf_pinn.physics.residuals_tke import C_EPS, P, RHO, THETA, U, W, filter_width, tke_loss, tke_terms, window_moments
-
+from wrf_pinn.physics.residuals_tke import (C_EPS, P, RHO, THETA, U, W, filter_width, pair_terms, tke_loss, tke_residual,
+                                            tke_terms, window_moments)
 ZSTAR = torch.tensor(PhysicsConfig().sgs_reference_z)
 G = PhysicsConfig().constants.gravity
 COS = torch.cos(2 * math.pi * torch.arange(15) / 15.0)[None, :, None, None, None]     # (1, 15, 1, 1, 1)
@@ -77,3 +77,27 @@ def test_gradients_reach_fluctuations():
     fluct.requires_grad_(True)
     tke_loss(tke_terms(fluct, mean, torch.zeros(1, 32, 32, 51), H, g)["residual"]).backward()
     assert fluct.grad.abs().sum() > 0
+
+def test_reduced_and_full_residual():
+    fluct, mean, H, g = _window(shear_rate=0.01, a=1.0, b=0.3)
+    e = torch.rand(1, 32, 32, 51) * 1e-3
+    full = tke_terms(fluct, mean, e, H, g, pressure=False)
+    red = tke_terms(fluct, mean, e, H, g, pressure=False, equation="reduced")
+    assert torch.equal(full["storage"], torch.zeros_like(full["storage"]))
+    assert torch.allclose(red["residual"], full["advection"] + full["dissipation"])
+    assert torch.allclose(full["residual"], full["advection"] - (full["buoyancy"] + full["shear"] + full["transport"]
+                                                                  - full["dissipation"]))
+    assert torch.allclose(tke_residual(full, "reduced"), red["residual"])
+
+def test_pair_storage():
+    """Window k has u' = w' = cos (e = 1/2), window k + 1 twice the amplitude (e = 2): storage = 1.5 / 900 s."""
+    f1, mean, H, _ = _window(a=1.0, w_sign=1.0)
+    f2, *_ = _window(a=2.0, w_sign=1.0)
+    H2 = H.expand(2, -1, -1)
+    g2 = TileGrid(H2, ZSTAR, 4027.5)
+    e = torch.rand(2, 32, 32, 51) * 1e-3
+    t = pair_terms(torch.cat([f1, f2]), mean.expand(2, -1, -1, -1, -1), e, H2, g2, equation="reduced")
+    assert t["residual"].shape == (1, 32, 32, 51)
+    assert torch.allclose(t["storage"], torch.full_like(t["storage"], 1.5 / 900.0), atol=1e-7)
+    assert torch.allclose(t["dissipation"], 0.5 * C_EPS * (e[0] + e[1]) / filter_width(g2, H2).mean(0))
+    assert torch.allclose(t["residual"], t["storage"] + t["advection"] + t["dissipation"])

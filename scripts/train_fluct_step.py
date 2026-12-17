@@ -21,7 +21,7 @@ from torch.utils.data import DataLoader, Dataset
 from wrf_pinn.data.fluct_minutes import GRID, VARS, case_path, completion, read_window, read_window_tke
 from wrf_pinn.models.fluct_fno import build_fluct_fno, relative_l2
 from wrf_pinn.physics.grid_ops import TileGrid
-from wrf_pinn.physics.residuals_tke import tke_loss, tke_terms
+from wrf_pinn.physics.residuals_tke import pair_terms, tke_loss, tke_terms
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--cases-dir", type=Path, required=True, help="land15_8var root (metadata.json, train/, test/)")
@@ -56,6 +56,10 @@ ap.add_argument("--tke-scale", type=Path, default=None, help="tke_budget.npz fro
 ap.add_argument("--tke-level-mean", action="store_true", help="residual averaged over each level before squaring")
 ap.add_argument("--tke-checkpoint-every", type=int, default=200, help="phase 3 steps between model.pt saves and held-out rollouts")
 ap.add_argument("--tke-grad-ckpt", action="store_true", help="activation checkpointing in the rollout (less memory, slower)")
+ap.add_argument("--tke-equation", choices=("full", "reduced"), default="full",
+                help="full: slide-13 budget without pressure; reduced: storage + advection = - dissipation")
+ap.add_argument("--tke-storage", action="store_true",
+                help="storage d<e>/dt from two consecutive predicted windows of a tile; --tke-batch counts pairs")
 args = ap.parse_args()
 args.out.mkdir(parents=True, exist_ok=True)
 dev = args.device
@@ -66,7 +70,6 @@ torch.backends.cuda.matmul.allow_tf32 = True; torch.backends.cudnn.allow_tf32 = 
 meta = json.load(open(args.cases_dir / "metadata.json"))
 C = completion(args.cases_dir)
 NV, NM = len(VARS), 15
-
 
 def pick(split, n):
     names = sorted(meta["cases"][split])
@@ -262,13 +265,28 @@ class TKEWindows(Windows):
         fluct = fluct / fs[None, :, None, None, None]
         return tuple(torch.from_numpy(np.ascontiguousarray(a, dtype=np.float32)) for a in (static, fluct, mean, h, e32, zs))
 
+class TKEPairs(TKEWindows):
+    """Windows k and k + 1 of one tile, both training windows; each item stacks the two along a new first dim."""
+
+    def __init__(self, split, names, norm):
+        have = set(names)
+        nxt = lambda n: f"{n.split('_win')[0]}_win{int(n.split('_win')[1]) + 1:02d}"
+        super().__init__(split, [m for n in names if nxt(n) in have for m in (n, nxt(n))], norm)
+
+    def __len__(self):
+        return len(self.names) // 2
+
+    def __getitem__(self, i):
+        return tuple(torch.stack(a) for a in zip(super().__getitem__(2 * i), super().__getitem__(2 * i + 1)))
 
 def run_tke(log):
     """Phase 3: each step rolls --tke-batch random training windows out from the simulation's minute 1 (14 steps,
     predictions fed back), then loss = data weight * rollout data loss + TKE weight * TKE residual loss (no pressure)."""
     if not PREV:
         raise SystemExit("phase 3 needs --inputs previous")
-    ds = TKEWindows("train", train_names, norm)
+    ds = TKEPairs("train", train_names, norm) if args.tke_storage else TKEWindows("train", train_names, norm)
+    print(f"phase 3: {len(ds)} training {'window pairs' if args.tke_storage else 'windows'}, {args.tke_equation} equation",
+          flush=True)
     draws = torch.utils.data.RandomSampler(ds, replacement=True, num_samples=args.tke_steps * args.tke_batch,
                                            generator=torch.Generator().manual_seed(7))
     dl = DataLoader(ds, batch_size=args.tke_batch, sampler=draws, num_workers=args.workers, pin_memory=CUDA,
@@ -280,13 +298,17 @@ def run_tke(log):
         pg["lr"] = args.tke_lr
     t0, last, sums = time.time(), time.time(), torch.zeros(2, device=dev)
     for s, (S, F, M, H, E, Z) in enumerate(dl, 1):
+        if args.tke_storage:                                       # (pairs, 2, ...) -> all windows k, then all windows k + 1
+            S, F, M, H, E, Z = (a.transpose(0, 1).flatten(0, 1) for a in (S, F, M, H, E, Z))
         S, F, M, H, E = (a.to(dev, non_blocking=True) for a in (S, F, M, H, E))
         x, preds, data = F[:, 0], [F[:, 0]], 0.0
         for r in range(NM - 1):                                    # free rollout: minute r prediction -> minute r + 1
             x = torch.utils.checkpoint.checkpoint(step, S, x, use_reentrant=False) if args.tke_grad_ckpt else step(S, x)
             preds.append(x)
             data = data + relative_l2(x, F[:, r + 1]).mean() / (NM - 1)
-        terms = tke_terms(torch.stack(preds, 1) * fsd, M, E, H, TileGrid(H, Z[0].to(dev), zt), pressure=False)
+        budget = pair_terms if args.tke_storage else tke_terms
+        terms = budget(torch.stack(preds, 1) * fsd, M, E, H, TileGrid(H, Z[0].to(dev), zt), pressure=False,
+                       equation=args.tke_equation)
         tke = tke_loss(terms["residual"], scale, level_mean=args.tke_level_mean)
         loss = args.tke_data_weight * data + args.tke_weight * tke
         opt.zero_grad(set_to_none=True); loss.backward()
