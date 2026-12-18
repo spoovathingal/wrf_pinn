@@ -194,6 +194,10 @@ def main() -> int:
                     help="end early at this step; the lr schedule still spans --epochs")
     ap.add_argument("--terrain-input", action="store_true",
                     help="the latent also reads each subdomain's ground height map (--latent raw or encoder)")
+    ap.add_argument("--pino-init", type=Path, default=None,
+                    help="train the normal-stress FNO (PINO) on this PINN's mean fields, starting from this "
+                         "train_fluct_fno.py run folder (needs --lazy, --checkpoint, one GPU)")
+    ap.add_argument("--tke-weight", type=float, default=0.1, help="weight of the PINO's reduced TKE loss")
     args = ap.parse_args()
 
     if min(args.epochs, args.batch_cases, args.log_every, args.checkpoint_every) < 1:
@@ -240,7 +244,7 @@ def main() -> int:
         # Preprocessing preserves FastEddy qv in g/kg.
         # Convert to kg/kg inside the physics calculations.
 
-        all_paths = sorted((args.cases_dir / "train").glob("*.npz"))
+        all_paths = sorted((args.cases_dir / "train").rglob("*.npz"))
         if args.n_cases is not None:
             all_paths = all_paths[:args.n_cases]
 
@@ -357,8 +361,15 @@ def main() -> int:
             physics.residual_dim)
 
         if args.lazy:
+            pino = None
+            if args.pino_init:
+                from wrf_pinn.training.coupled import PinoCoupling
+                if not args.checkpoint:
+                    raise ValueError("--pino-init needs --checkpoint (the PINO saves next to it)")
+                pino = PinoCoupling(args.pino_init, args.tke_weight, paths, args.cases_dir, scaling,
+                                    args.terrain_top_height, Path(args.checkpoint).parent, device)
             hist = train_conditional(
-                model, config=cfg, case_paths=paths,
+                model, config=cfg, case_paths=paths, pino=pino,
             )
         else:
             t0 = time.time()
@@ -381,7 +392,7 @@ def main() -> int:
                 hist.total[0], hist.total[-1],
             )
         if args.score_out and rank == 0:
-            test = sorted((args.cases_dir / "test").glob("*.npz"))
+            test = sorted((args.cases_dir / "test").rglob("*.npz"))
             t0 = time.time()
             result = score_cases(model, test, cfg, read, device, readers=args.readers)
             result.update(step=len(hist.total), test_cases=len(test), score_seconds=time.time() - t0,

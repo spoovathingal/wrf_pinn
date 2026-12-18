@@ -101,3 +101,18 @@ def test_pair_storage():
     assert torch.allclose(t["storage"], torch.full_like(t["storage"], 1.5 / 900.0), atol=1e-7)
     assert torch.allclose(t["dissipation"], 0.5 * C_EPS * (e[0] + e[1]) / filter_width(g2, H2).mean(0))
     assert torch.allclose(t["residual"], t["storage"] + t["advection"] + t["dissipation"])
+
+def test_stress_pair_terms_match_pair_terms():
+    """Normal stresses taken from the fluctuations give the same reduced terms as the fluctuations themselves."""
+    from wrf_pinn.physics.residuals_tke import stress_pair_terms
+    f1, mean, H, _ = _window(shear_rate=0.01, a=1.0)
+    f2 = _window(shear_rate=0.01, a=1.5)[0]
+    mean[:, 1] = 2.0 + 0.001 * torch.arange(32.0)[None, :, None, None]                       # v varies in x
+    fluct, M = torch.cat([f1, f2]), torch.cat([mean, mean])
+    H2 = torch.cat([H, H]); g = TileGrid(H2, ZSTAR, 4027.5)
+    e32 = torch.rand(2, 32, 32, 51)
+    ref = pair_terms(fluct, M, e32, H2, g, pressure=False, equation="reduced")
+    stress = torch.stack([window_moments(fluct)["stress"][:, i, i] for i in range(3)], 1)
+    got = stress_pair_terms(stress, M[:, :3], e32, H2, g)
+    for k in ("storage", "advection", "dissipation", "residual"):
+        assert torch.allclose(got[k], ref[k], rtol=1e-5, atol=1e-9), k

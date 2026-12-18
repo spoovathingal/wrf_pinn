@@ -102,3 +102,20 @@ def tke_loss(residual, scale=None, mask=None, level_mean: bool = False):
         r = (r * m).sum((1, 2)) / m.sum((0, 1)).clamp_min(1.0)            # (n, nz)
         return r[:, mask.any((0, 1))].pow(2).mean()
     return r[:, mask].pow(2).mean()
+
+
+def stress_pair_terms(stress, mean_uvw, e_sgs_32, height, grid: TileGrid, physics: PhysicsConfig = PhysicsConfig(),
+                      dt: float = 900.0):
+    """Reduced equation from window normal stresses (the normal-stress FNO): storage + advection + dissipation.
+    stress (2n, 3, nx, ny, nz) u'u' v'v' w'w'; mean_uvw (2n, 3, ...); e_sgs_32 (2n, ...); first half window k of each
+    tile, second half window k + 1 (as pair_terms). Each term (n, ...), averaged over the two windows; storage
+    = (<e>_k+1 - <e>_k) / dt."""
+    e = 0.5 * stress.float().sum(1)
+    d = (grid.ddx, grid.ddy, grid.ddz)
+    adv = sum(mean_uvw[:, j].float() * d[j](e) for j in range(3))
+    diss = C_EPS * e_sgs_32.float() / filter_width(grid, height, physics)
+    n = e.shape[0] // 2
+    out = {"storage": (e[n:] - e[:n]) / dt, "advection": 0.5 * (adv[:n] + adv[n:]),
+           "dissipation": 0.5 * (diss[:n] + diss[n:])}
+    out["residual"] = tke_residual(out, "reduced")
+    return out

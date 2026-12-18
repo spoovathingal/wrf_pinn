@@ -1028,23 +1028,24 @@ class _CaseFiles(torch.utils.data.Dataset):
     """One case per index, read in a DataLoader worker process."""
 
     def __init__(self, paths: "list[str | Path]", latent: str = "pod",
-                 initial_from_targets: bool = False, time_mean: bool = False) -> None:
+                 initial_from_targets: bool = False, time_mean: bool = False, extra=None) -> None:
         self.paths, self.latent = list(paths), latent
-        self.initial_from_targets, self.time_mean = initial_from_targets, time_mean
+        self.initial_from_targets, self.time_mean, self.extra = initial_from_targets, time_mean, extra
 
     def __len__(self) -> int:
         return len(self.paths)
 
-    def __getitem__(self, i: int) -> ConditionalCase:
-        return read_conditional_case(self.paths[i], self.latent, self.initial_from_targets,
+    def __getitem__(self, i: int):
+        case = read_conditional_case(self.paths[i], self.latent, self.initial_from_targets,
                                      self.time_mean).as_torch(device="cpu")
+        return case if self.extra is None else (case, self.extra(self.paths[i]))
 
 
 class _StepDraws(torch.utils.data.Sampler):
     """Each step's case indices, drawn exactly as the in-process path draws them."""
 
-    def __init__(self, n_cases: int, k: int, seed: int, n_steps: int) -> None:
-        self.n_cases, self.k, self.seed, self.n_steps = n_cases, k, seed, n_steps
+    def __init__(self, n_cases: int, k: int, seed: int, n_steps: int, draw=None) -> None:
+        self.n_cases, self.k, self.seed, self.n_steps, self.draw = n_cases, k, seed, n_steps, draw
 
     def __len__(self) -> int:
         return self.n_steps
@@ -1052,13 +1053,21 @@ class _StepDraws(torch.utils.data.Sampler):
     def __iter__(self):
         rng = torch.Generator().manual_seed(self.seed)
         for _ in range(self.n_steps):
-            yield torch.randperm(self.n_cases, generator=rng)[:self.k].tolist()
+            yield (self.draw(self.k, rng) if self.draw is not None
+                   else torch.randperm(self.n_cases, generator=rng)[:self.k].tolist())
 
 
-def _collate_passes(picked: "list[ConditionalCase]", per_pass: int,
-                    cfg: ConditionalTrainConfig) -> list[CaseBatch]:
-    """A step's cases, stacked into its passes (runs in the worker)."""
-    return [stack_cases(picked[s:s + per_pass], cfg) for s in range(0, len(picked), per_pass)]
+def _collate_passes(picked: list, per_pass: int, cfg: ConditionalTrainConfig):
+    """A step's cases, stacked into its passes, and the PINO extras if any (runs in the worker)."""
+    extra = None
+    if isinstance(picked[0], tuple):
+        picked, extra = [c for c, _ in picked], stack_extra([e for _, e in picked])
+    return [stack_cases(picked[s:s + per_pass], cfg) for s in range(0, len(picked), per_pass)], extra
+
+
+def stack_extra(items: list[dict]) -> dict:
+    """Per-case PINO extras (training.coupled.read_extra) -> one dict of stacked tensors."""
+    return {k: torch.stack([d[k] for d in items]) for k in items[0]}
 
 
 def _world() -> tuple[int, int]:
@@ -1075,6 +1084,7 @@ def train_conditional(
     *,
     case_paths: "list[str | Path] | None" = None,
     on_step: "Callable[[int], None] | None" = None,
+    pino=None,
 ) -> ConditionalHistory:
     """Train the shared model and return the loss history.
 
@@ -1082,7 +1092,8 @@ def train_conditional(
     step. When torch.distributed is initialized, each process trains on the cases
     it was given and gradients are averaged across processes every step.
     ``on_step(epoch)`` runs after each optimizer step, for benchmark timing and
-    profiler hooks; it must not touch the model."""
+    profiler hooks; it must not touch the model. ``pino``: a training.coupled.PinoCoupling,
+    trained in the same steps on this model's mean fields (lazy mode, one GPU)."""
     if not cases and not case_paths:
         raise ValueError("train_conditional needs cases or case_paths.")
 
@@ -1106,6 +1117,8 @@ def train_conditional(
                 f"Model {name} normalization must match the training state scaling.")
 
     rank, world = _world()
+    if pino is not None and (world > 1 or not case_paths):
+        raise ValueError("PINO coupling runs on one GPU with case_paths (--lazy).")
     device = _resolve_device(config.device)
     cuda = device.type == "cuda"
     model.to(device)
@@ -1151,7 +1164,11 @@ def train_conditional(
             picked = [cases[i] for i in idx]
         passes = [stack_cases(picked[s:s + per_pass], config)
                   for s in range(0, len(picked), per_pass)]
-        return [b.pin() for b in passes] if cuda else passes
+        passes = [b.pin() for b in passes] if cuda else passes
+        if pino is None:
+            return passes, None
+        extra = stack_extra(list(readers.map(lambda i: pino.read(case_paths[i]), idx)))
+        return passes, ({k: v.pin_memory() for k, v in extra.items()} if cuda else extra)
 
     weights = {"data": config.weight_data, "initial": config.weight_initial,
                "flow_boundary": config.weight_flow_boundary,
@@ -1171,7 +1188,8 @@ def train_conditional(
         + ( SURFACE_RAW_NAMES if config.weight_surface != 0.0 else () ) )
     start_epoch = _maybe_resume(model, optimizer, history, config, device, balancer)
     k = min(config.batch_cases, n_cases)
-    draw = lambda: torch.randperm(n_cases, generator=rng)[:k].tolist()
+    draw = ((lambda: pino.draw(k, rng)) if pino is not None
+            else lambda: torch.randperm(n_cases, generator=rng)[:k].tolist())
     fixed_grid = None
     if config.collocation in ("fixed-grid", "grid"):
         first = (read_conditional_case(case_paths[0], config.latent, config.initial_from_targets,
@@ -1198,7 +1216,9 @@ def train_conditional(
     n_steps = last - start_epoch + 1
     if case_paths is not None and config.loader_workers > 0:
         loader = torch.utils.data.DataLoader(
-            _CaseFiles(case_paths, config.latent, config.initial_from_targets, config.time_mean), batch_sampler=_StepDraws(n_cases, k, config.seed + rank, n_steps),
+            _CaseFiles(case_paths, config.latent, config.initial_from_targets, config.time_mean,
+                       None if pino is None else pino.read),
+            batch_sampler=_StepDraws(n_cases, k, config.seed + rank, n_steps, None if pino is None else pino.draw),
             num_workers=config.loader_workers, collate_fn=partial(_collate_passes, per_pass=per_pass, cfg=config),
             pin_memory=cuda, prefetch_factor=2, persistent_workers=False)
         batches = iter(loader)
@@ -1211,7 +1231,10 @@ def train_conditional(
 
     for epoch in range(start_epoch, last + 1):
         t_wait = time.perf_counter()
-        passes = [b.to(device) for b in next_batch()]
+        passes, extra = next_batch()
+        passes = [b.to(device) for b in passes]
+        if extra is not None:
+            extra = {n: v.to(device, non_blocking=True) for n, v in extra.items()}
         wait_window += time.perf_counter() - t_wait
         if pool is not None and epoch < last:
             pending = pool.submit(host_batch, draw())
@@ -1259,7 +1282,11 @@ def train_conditional(
             if raw_sums is not None:
                 raw_sums[:-1] += b.k * torch.stack([ batch_raw[n] for n in raw_names ])
                 raw_sums[-1] += b.k
+            if pino is not None:
+                pino.collect(model, b)
             del batch, total, b, batch_raw  # free this pass's graph before the next
+        if pino is not None:  # before the PINN step, so a two-way gradient would reach the PINN in this step
+            pino.backward(extra)
         if prof is not None:
             if cuda:
                 torch.cuda.synchronize()
@@ -1290,6 +1317,8 @@ def train_conditional(
             prof["bwd"] += time.perf_counter() - t; t = time.perf_counter()
         with record_function("step/optimizer"):
             optimizer.step()
+            if pino is not None:
+                pino.step()
         if prof is not None:
             if cuda:
                 torch.cuda.synchronize()
@@ -1332,6 +1361,8 @@ def train_conditional(
             )
             print(f"  raw residual RMS (physical units): {raw_parts}",
                 file=sys.stderr, flush=True)
+            if pino is not None:
+                print(pino.report(), file=sys.stderr, flush=True)
 
             if watch["sat"] or watch["lat"]:
                 msg = f"  collapse check: first tanh saturated {torch.stack(watch['sat']).mean():.3f}" if watch["sat"] else "  collapse check:"
@@ -1354,6 +1385,8 @@ def train_conditional(
         if rank == 0 and config.checkpoint_path and (epoch % config.checkpoint_every == 0
                                                      or epoch == last):
             _save_checkpoint(model, optimizer, history, epoch, config, manifest, balancer)
+            if pino is not None:
+                pino.save(epoch)
 
     if pool is not None:
         pool.shutdown()
