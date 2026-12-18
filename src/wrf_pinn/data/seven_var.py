@@ -58,7 +58,8 @@ def complete_seven_var(path: Path, members: dict, blob) -> dict:
     members holds the case's float32 arrays (targets with 7 columns, interior,
     initial_coords, terrain, surface, times); blob is the open .npz (for ini_raw).
     Returns {targets (8 columns), surface_fe_state, surface_z0m, surface_height}."""
-    c = _completion(str(Path(path).parent.parent))
+    root = next(d for d in Path(path).resolve().parents if (d / "metadata.json").is_file())   # split/ or split/winWW/
+    c = _completion(str(root))
     so, ss, co, cs = c["state_offset"], c["state_scale"], c["coord_offset"], c["coord_scale"]
     top = float(c["terrain_top_height"])
     terrain = members["terrain"].astype(np.float64)                 # grid x, grid y, height (m)
