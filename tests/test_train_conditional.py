@@ -421,6 +421,33 @@ def test_loader_workers_give_identical_training(tmp_path):
     assert history(2) == history(0)
 
 
+@pytest.mark.parametrize("workers", [0, 2])
+def test_resumed_run_matches_uninterrupted_run(tmp_path, workers):
+    """Stopping and resuming draws the same cases, so every later loss is the same."""
+    paths = []
+    for i in range(8):
+        paths.append(str(tmp_path / f"c{i}.npz"))
+        _write_case_npz(tmp_path / f"c{i}.npz", i)
+    from wrf_pinn.data.conditional_case import read_conditional_case
+    latent = read_conditional_case(paths[0]).z.shape[0]
+
+    def run(name: str, stop=None):
+        torch.manual_seed(0)
+        model = ConditionalModel(latent, ConditionalModelConfig(hidden_layers=2, hidden_width=16))
+        cfg = ConditionalTrainConfig(epochs=10, stop_epoch=stop, batch_cases=2, device="cpu", log_every=100,
+                                     loader_workers=workers, checkpoint_path=str(tmp_path / name), **_DATA_ONLY)
+        return train_conditional(model, config=cfg, case_paths=paths).total
+
+    run("stopped.pt", stop=4)
+    assert run("stopped.pt") == pytest.approx(run("full.pt"), rel=1e-5)
+
+
+def test_larger_batch_keeps_the_same_first_cases_after_resume():
+    full = list(tc._StepDraws(50, 4, 0, 10))
+    assert list(tc._StepDraws(50, 4, 0, 6, skip=4)) == full[4:]
+    assert [d[:4] for d in tc._StepDraws(50, 8, 0, 6, skip=4)] == full[4:]
+
+
 def test_average_across_processes_matches_per_tensor_reduce(monkeypatch):
     """One packed all-reduce gives each gradient and the losses their own average."""
     import wrf_pinn.training.train_conditional as tc

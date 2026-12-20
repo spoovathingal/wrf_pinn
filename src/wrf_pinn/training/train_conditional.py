@@ -1042,19 +1042,22 @@ class _CaseFiles(torch.utils.data.Dataset):
 
 
 class _StepDraws(torch.utils.data.Sampler):
-    """Each step's case indices, drawn exactly as the in-process path draws them."""
+    """Each step's case indices, drawn exactly as the in-process path draws them. ``skip``: steps already trained
+    (resume); their draws are made and dropped, so a resumed run sees the cases the uninterrupted run would."""
 
-    def __init__(self, n_cases: int, k: int, seed: int, n_steps: int, draw=None) -> None:
-        self.n_cases, self.k, self.seed, self.n_steps, self.draw = n_cases, k, seed, n_steps, draw
+    def __init__(self, n_cases: int, k: int, seed: int, n_steps: int, draw=None, skip: int = 0) -> None:
+        self.n_cases, self.k, self.seed, self.n_steps, self.draw, self.skip = n_cases, k, seed, n_steps, draw, skip
 
     def __len__(self) -> int:
         return self.n_steps
 
     def __iter__(self):
         rng = torch.Generator().manual_seed(self.seed)
-        for _ in range(self.n_steps):
-            yield (self.draw(self.k, rng) if self.draw is not None
+        for step in range(self.skip + self.n_steps):
+            idx = (self.draw(self.k, rng) if self.draw is not None
                    else torch.randperm(self.n_cases, generator=rng)[:self.k].tolist())
+            if step >= self.skip:
+                yield idx
 
 
 def _collate_passes(picked: list, per_pass: int, cfg: ConditionalTrainConfig):
@@ -1218,13 +1221,16 @@ def train_conditional(
         loader = torch.utils.data.DataLoader(
             _CaseFiles(case_paths, config.latent, config.initial_from_targets, config.time_mean,
                        None if pino is None else pino.read),
-            batch_sampler=_StepDraws(n_cases, k, config.seed + rank, n_steps, None if pino is None else pino.draw),
+            batch_sampler=_StepDraws(n_cases, k, config.seed + rank, n_steps, None if pino is None else pino.draw,
+                                     skip=start_epoch - 1),
             num_workers=config.loader_workers, collate_fn=partial(_collate_passes, per_pass=per_pass, cfg=config),
             pin_memory=cuda, prefetch_factor=2, persistent_workers=False)
         batches = iter(loader)
         next_batch = lambda: next(batches)
         pool = None
     else:
+        for _ in range(start_epoch - 1):      # resume: drop the draws of the steps already trained (see _StepDraws)
+            draw()
         pool = ThreadPoolExecutor(max_workers=1)
         pending = pool.submit(host_batch, draw())
         next_batch = lambda: pending.result()
