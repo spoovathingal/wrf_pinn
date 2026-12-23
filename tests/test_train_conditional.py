@@ -894,3 +894,17 @@ def test_initial_from_targets_needs_grid_interior(tmp_path):
     np.savez(path, **blob)
     with pytest.raises(ValueError, match="initial grid at each lead"):
         read_conditional_case(path, "raw", initial_from_targets=True)
+
+
+def test_pino_lr_follows_the_pinn_schedule():
+    """The PINO's AdamW lr is LR times the PINN's lr over its peak."""
+    from wrf_pinn.training.coupled import LR, PinoCoupling
+    pino = PinoCoupling.__new__(PinoCoupling)
+    w = torch.nn.Parameter(torch.ones(3))
+    pino.opt = torch.optim.AdamW([w], lr=LR)
+    w.grad = torch.ones(3)
+    pino.step(0.1)
+    assert pino.opt.param_groups[0]["lr"] == pytest.approx(LR * 0.1)
+    w.grad = torch.ones(3)
+    pino.step()
+    assert pino.opt.param_groups[0]["lr"] == pytest.approx(LR)

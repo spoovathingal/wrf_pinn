@@ -25,7 +25,7 @@ from wrf_pinn.models.fluct_fno import inputs_from_fields, load_fluct_fno, relati
 from wrf_pinn.physics.grid_ops import TileGrid, interior_mask
 from wrf_pinn.physics.residuals_tke import stress_pair_terms, tke_loss
 
-LR = 1e-4                                    # AdamW, constant: fine-tuning a trained FNO
+LR = 1e-4                                    # AdamW peak; follows the PINN schedule (step lr_scale): fine-tuning a trained FNO
 MEAN_VARS = [STATE_VARS.index(v) for v in ("u", "v", "w", "theta")]
 N_NODE = int(np.prod(GRID))
 
@@ -128,7 +128,11 @@ class PinoCoupling:
                     **{f"{n}_rms": t[n][:, self.mask].detach().pow(2).mean().sqrt() for n in
                        ("storage", "advection", "dissipation", "residual")}}
 
-    def step(self) -> None:
+    def step(self, lr_scale: float = 1.0) -> None:
+        """lr_scale: the PINN's current lr over its peak, so the PINO decays on the same schedule (1 when constant)."""
+        self.lr = LR * lr_scale
+        for g in self.opt.param_groups:
+            g["lr"] = self.lr
         self.opt.step()
         self.opt.zero_grad(set_to_none=True)
 
@@ -136,7 +140,7 @@ class PinoCoupling:
         v = {k: x.item() for k, x in self.log.items()}
         return (f"  PINO data(rel L2 u'u' v'v' w'w')={v['data']:.4f} tke={v['tke']:.4g} | rms m2/s3: storage "
                 f"{v['storage_rms']:.2e} advection {v['advection_rms']:.2e} dissipation {v['dissipation_rms']:.2e} "
-                f"residual {v['residual_rms']:.2e} | grad {float(self.grad):.3g}")
+                f"residual {v['residual_rms']:.2e} | grad {float(self.grad):.3g} | lr {getattr(self, 'lr', LR):.2e}")
 
     def save(self, epoch: int) -> None:
         self.out_dir.mkdir(parents=True, exist_ok=True)
@@ -146,5 +150,5 @@ class PinoCoupling:
             if not (self.out_dir / f).exists():
                 shutil.copy(self.fno_dir / f, self.out_dir / f)
         shutil.copy(self.out_dir / "model.pt", self.out_dir / f"model_step{epoch:06d}.pt")
-        json.dump({"epoch": epoch, "fno_init": str(self.fno_dir), "tke_weight": self.tke_weight, "lr": LR,
+        json.dump({"epoch": epoch, "fno_init": str(self.fno_dir), "tke_weight": self.tke_weight, "lr": getattr(self, "lr", LR),
                    "time": time.strftime("%Y-%m-%d %H:%M:%S")}, open(self.out_dir / "state.json", "w"))

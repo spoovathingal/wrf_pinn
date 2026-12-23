@@ -1324,7 +1324,7 @@ def train_conditional(
         with record_function("step/optimizer"):
             optimizer.step()
             if pino is not None:
-                pino.step()
+                pino.step(lr / config.learning_rate)
         if prof is not None:
             if cuda:
                 torch.cuda.synchronize()
