@@ -11,7 +11,8 @@ import torch
 import math
 
 from wrf_pinn.config.physics import DEFAULT_PHYSICS, PhysicsConfig
-from wrf_pinn.physics.residuals_pde import _diagnostic_sgs_coefficients, _physical_gradient
+from wrf_pinn.physics.residuals_pde import (
+    _diagnose_moist_state, _diagnostic_sgs_coefficients, _physical_gradient)
 from wrf_pinn.config.scaling import DEFAULT_RESIDUAL_SCALING, ResidualScalingConfig
 
 
@@ -189,13 +190,14 @@ def _validate_no_penetration_z_wall_inputs(coordinates: torch.Tensor, state: tor
     return bottom_mask
 
 def _surface_layer_transfer_coefficients(
-    theta, z1, z0m, fric_vel, ht_flux, physics, *, check_values=True,
+    theta, z1, z0m, fric_vel, ht_flux, physics, *, z0t=None, check_values=True,
 ):
-    """2020 Dyer coefficients with |zeta| <= 2.5.
+    """FastEddy v5 transfer coefficients with |zeta| <= 2.5.
 
-    All inputs are physical (N, 1) tensors. Thermal roughness is
-    assumed equal to momentum roughness, as in the 2020 formula.
+    All inputs are physical (N, 1) tensors. ``z0t`` is the roughness length
+    for heat; None uses the momentum roughness ``z0m``.
     """
+    z0t = z0m if z0t is None else z0t
     kappa = physics.constants.von_karman_constant
     gravity = physics.constants.gravity
 
@@ -217,20 +219,41 @@ def _surface_layer_transfer_coefficients(
         2.0 * torch.log((1.0 + xi.square()) / 2.0)
     )
 
-    psi_m = torch.where(zeta < 0.0, psi_m_unstable, -5.0 * zeta)
-    psi_h = torch.where(zeta < 0.0, psi_h_unstable, -5.0 * zeta)
+    # Stable branch; a zero argument would give an infinite gradient of the power.
+    stable_zeta = zeta.clamp_min(1.0e-12)
+    psi_m_stable = -6.1 * torch.log(stable_zeta + (1.0 + stable_zeta.pow(2.5)).pow(1.0 / 2.5))
+    psi_h_stable = -5.3 * torch.log(stable_zeta + (1.0 + stable_zeta.pow(1.1)).pow(1.0 / 1.1))
 
-    log_z = torch.log((z1 + z0m) / z0m)
-    Dm = log_z - psi_m
-    Dh = log_z - psi_h
+    psi_m = torch.where(zeta < 0.0, psi_m_unstable, psi_m_stable)
+    psi_h = torch.where(zeta < 0.0, psi_h_unstable, psi_h_stable)
+
+    Dm = torch.log((z1 + z0m) / z0m) - psi_m
+    Dh = torch.log((z1 + z0t) / z0t) - psi_h
 
     if check_values:
-        if not bool((torch.isfinite(Dm) & torch.isfinite(Dh) & (Dm > 0.0) & (Dh > 0.0)).all()):
-            raise ValueError("Surface transfer denominators must be finite and positive.")
+        if not bool((torch.isfinite(Dm) & torch.isfinite(Dh)).all()):
+            raise ValueError("Surface transfer denominators must be finite.")
 
-    cd = kappa**2 / Dm.square()
-    ch = kappa**2 / (Dm * Dh)
+    # FastEddy limits both coefficients to [0, 1]. Same values as clamping the
+    # quotients, but the gradient stays finite where a denominator is near zero.
+    k2 = kappa**2
+    DmDh = Dm * Dh
+    cd = k2 / Dm.square().clamp_min(k2)
+    ch = torch.where(DmDh > 0.0, k2 / DmDh.clamp_min(k2), torch.zeros_like(DmDh))
     return cd, ch
+
+def _inferred_skin_theta(theta_fe, ht_flux, ch_fe, U_fe):
+    """Skin theta from htFlux = ch * U * (theta_skin - theta_1). Where the limited
+    ch is zero no heat is exchanged, so the first-level theta is used."""
+    exchanges = ch_fe > 0.0
+    ch_safe = torch.where(exchanges, ch_fe, torch.ones_like(ch_fe))
+    return torch.where(exchanges, theta_fe + ht_flux / (ch_safe * U_fe), theta_fe)
+
+def _skin_theta_from_tskin(tskin, theta_1, q_v_1, rho_d_1, physics):
+    """Skin potential temperature from skin temperature (K) and the FE state at the
+    first level, whose moist equation of state gives the pressure. q_v in data units."""
+    pressure = _diagnose_moist_state(theta_1, q_v_1, rho_d_1, physics)[0]
+    return tskin * (physics.constants.reference_pressure / pressure).pow(physics.constants.kappa)
 
 def no_penetration_z_wall_residuals(
     coordinates: torch.Tensor, state: torch.Tensor,
@@ -248,6 +271,7 @@ def no_penetration_z_wall_residuals(
     terrain_height: torch.Tensor, terrain_slopes: torch.Tensor,
     filter_width: torch.Tensor,
     raw_residuals: dict[str, torch.Tensor] | None = None,
+    z0t: "torch.Tensor | None" = None, theta_skin: "torch.Tensor | None" = None,
 ) -> dict[str, torch.Tensor]:
     """Return terrain no-penetration, surface stress, and heat-flux residuals.
 
@@ -256,6 +280,8 @@ def no_penetration_z_wall_residuals(
     the first off-wall reference height.
 
     fric_vel [m/s] and ht_flux [K m/s] are physical (N, 1) tensors.
+    z0t [m] and theta_skin [K] are physical (N, 1) FE values; without them z0m
+    serves for heat and the skin theta is inferred from ht_flux.
     terrain_height is physical elevation [m]; terrain_slopes contains
     physical (dh/dx, dh/dy).
 
@@ -339,6 +365,7 @@ def no_penetration_z_wall_residuals(
     fric_vel = fric_vel.to(state).detach()
     ht_flux = ht_flux.to(state).detach()
     z0m = z0m.to(state).detach()
+    z0t = None if z0t is None else z0t.to(state).detach()
     surface_fe_state = surface_fe_state.to(state).detach()
 
     u_index = physics.variable_index("u")
@@ -395,21 +422,22 @@ def no_penetration_z_wall_residuals(
     rho_fe, u_fe, v_fe, theta_fe = surface_fe_state.split(1, dim=1)
 
     cd_model, ch_model = _surface_layer_transfer_coefficients(
-        theta_1, z1, z0m, fric_vel, ht_flux, physics, check_values=check_values)
+        theta_1, z1, z0m, fric_vel, ht_flux, physics, z0t=z0t, check_values=check_values)
 
     # Prescribed skin temperature comes exclusively from FE inputs.
     # No model prediction or trainable gradient enters this calculation.
     with torch.no_grad():
         cd_fe, ch_fe = _surface_layer_transfer_coefficients(
-            theta_fe, z1, z0m, fric_vel, ht_flux, physics, check_values=check_values)
+            theta_fe, z1, z0m, fric_vel, ht_flux, physics, z0t=z0t, check_values=check_values)
 
         U_fe = torch.sqrt(u_fe.square() + v_fe.square())
 
         if check_values and not bool((torch.isfinite(U_fe) & (U_fe > 0.0)).all()):
             raise ValueError("Inferring skin theta requires positive finite FE wind speed.")
 
-        # htFlux_FE = ch_FE * U_FE * (theta_skin_FE - theta_FE).
-        theta_skin_fe = theta_fe + ht_flux / (ch_fe * U_fe)
+        # Without the file's skin temperature: htFlux_FE = ch_FE * U_FE * (theta_skin_FE - theta_FE).
+        theta_skin_fe = (_inferred_skin_theta(theta_fe, ht_flux, ch_fe, U_fe) if theta_skin is None
+                         else theta_skin.to(state))
 
         if check_values and not bool((torch.isfinite(theta_skin_fe) & (theta_skin_fe > 0.0)).all()):
             raise ValueError("Inferred skin theta must be finite and positive.")

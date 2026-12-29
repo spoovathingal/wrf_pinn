@@ -25,7 +25,9 @@ from wrf_pinn.config.scaling import DEFAULT_RESIDUAL_SCALING, ResidualScalingCon
 from wrf_pinn.physics.residuals_pde import (
     cartesian_zero_forcing_residuals, cartesian_zero_forcing_residuals_taylor,
 )
-from wrf_pinn.physics.residuals_boundary import no_penetration_z_wall_residuals, _surface_layer_transfer_coefficients
+from wrf_pinn.physics.residuals_boundary import (
+    no_penetration_z_wall_residuals, _inferred_skin_theta, _skin_theta_from_tskin,
+    _surface_layer_transfer_coefficients)
 from wrf_pinn.training.loss_weights import METHODS, GradBalance
 from wrf_pinn.physics.taylor import Jet, coordinate_jet, taylor_forward, transform_state_jet
 from wrf_pinn.models.conditional import (
@@ -102,8 +104,12 @@ class ConditionalTrainConfig:
         water_vapor=0.03973627,
     )
     #: Source z is always the stretched FE reference height before compression.
-    #: FE terrain-compression height in metres, inferred for the CSTL dataset.
-    terrain_top_height: float = 4027.5
+    #: FE terrain-compression height in metres (BNF 50 m parent grid).
+    terrain_top_height: float = 4036.45
+
+    #: Skin theta of the surface layer: 'flux' (the value that reproduces the case's htFlux)
+    #: or 'tskin' (the case's skin temperature, when it has one).
+    skin_temperature: str = "flux"
 
     #: First FE reference-level height before terrain compression, in metres.
     fe_surface_reference_z: float = DEFAULT_PHYSICS.sgs_reference_z[0]
@@ -159,6 +165,8 @@ class ConditionalTrainConfig:
     #: train_conditional fills it from model.config.
     model_config: "ConditionalModelConfig | None" = None
     def __post_init__(self) -> None:
+        if self.skin_temperature not in ("tskin", "flux"):
+            raise ValueError("skin_temperature must be 'tskin' or 'flux'.")
         if not self.pde_equations or set(self.pde_equations) - set(PDE_RAW_NAMES):
             raise ValueError(f"pde_equations must be a non-empty subset of {PDE_RAW_NAMES}.")
         if (not math.isfinite(self.terrain_top_height) or self.terrain_top_height <= 0.0):
@@ -214,10 +222,14 @@ class CaseBatch:
     surface: torch.Tensor
     surface_fe_state: torch.Tensor  # physical (N, 4): rho_d, u, v, theta
     surface_z0m: torch.Tensor       # physical (N, 1), metres
+    surface_z0t: torch.Tensor       # physical (N, 1), metres; z0m where the case has no z0t
+    surface_theta_skin: torch.Tensor  # physical (N, 1), K
     terrain_x: torch.Tensor
     terrain_y: torch.Tensor
     terrain_h: torch.Tensor
     surface_geometry: torch.Tensor  # physical h, dh/dx, dh/dy per surface row
+    canopy: torch.Tensor          # physical (k, n_times, n_levels + 1, nx, ny, 3), top level zero; empty without canopy
+    canopy_time: torch.Tensor     # (k, n_times) snapshot times, seconds
     box_lo: torch.Tensor          # (k, n_coord) interior bounding box, for collocation
     box_hi: torch.Tensor
     interior_sizes: torch.Tensor
@@ -420,6 +432,21 @@ def _initial_grids(cases, initial, interior, model_off, model_scale,
     return batch
 
 
+def _surface_q_v(c: ConditionalCase, scaling) -> torch.Tensor:
+    """First-level q_v (n_times * n_surface, 1) of the case's own fields, in data units.
+    Needs the interior on the full initial grid at every lead, surface points in its x, y order."""
+    nt, ns = c.surface.shape[:2]
+    nz = c.initial.shape[1]
+    if c.interior.shape[0] != (nt - 1) * ns * nz or not torch.equal(
+            c.initial_coords[::nz, :2], c.surface[0, :, :2]):
+        raise ValueError(f"{c.name}: surface_tskin needs surface points on the full case grid.")
+    i = STATE_VARS.index("q_v")
+    if not bool((c.target_mask[::nz, i] == 1).all()):
+        raise ValueError(f"{c.name}: surface_tskin needs measured q_v at the first level.")
+    q = torch.cat((c.initial[i, 0], c.targets[::nz, i]))
+    return (scaling.q_v.offset + scaling.q_v.scale * q)[:, None]
+
+
 def stack_cases(cases: list[ConditionalCase], cfg: ConditionalTrainConfig) -> CaseBatch:
     """Concatenate torch cases (on one device) into a CaseBatch."""
     """Prepare model coordinates and terrain on CPU."""
@@ -449,7 +476,7 @@ def stack_cases(cases: list[ConditionalCase], cfg: ConditionalTrainConfig) -> Ca
         return (physical - model_off) / model_scale
 
     interior, initial, boundary, surface, geometry = [], [], [], [], []
-    surface_fe, surface_z0m = [], []
+    surface_fe, surface_z0m, surface_z0t, surface_theta_skin = [], [], [], []
 
     for c, grid in zip(cases, grids):
         interior.append( convert(c.interior, grid) )
@@ -475,6 +502,7 @@ def stack_cases(cases: list[ConditionalCase], cfg: ConditionalTrainConfig) -> Ca
 
         fe = c.surface_fe_state.reshape(-1, 4)
         roughness = c.surface_z0m.repeat(nt, 1)
+        heat_roughness = roughness if c.surface_z0t is None else c.surface_z0t.reshape(-1, 1)
 
         physical_xyt = (rows[:, :3] * source_scale[[0, 1, 3]] + source_off[[0, 1, 3]])
 
@@ -500,32 +528,28 @@ def stack_cases(cases: list[ConditionalCase], cfg: ConditionalTrainConfig) -> Ca
                 raise ValueError(
                     f"{c.name}: skin-theta inference requires positive finite FE wind speed.")
 
-            # Largest unstable correction in the helper's [-2.5, 2.5] range.
-            # Psi_h also bounds Psi_m, protecting both denominators.
-            xi_limit = (1.0 + 16.0 * 2.5)**0.25
-            psi_h_max = 2.0 * math.log((1.0 + xi_limit**2) / 2.0)
-            log_z = torch.log((z1 + roughness) / roughness)
-
-            if not bool((torch.isfinite(log_z) & (log_z > psi_h_max)).all()):
-                raise ValueError(
-                    f"{c.name}: surface geometry permits nonpositive MOST denominators.")
-
             try:
                 _, ch_fe = _surface_layer_transfer_coefficients(
                     fe[:, 3:4], z1, roughness, flux[:, 0:1], flux[:, 1:2], cfg.physics,
-                    check_values=True)
+                    z0t=heat_roughness, check_values=True)
             except ValueError as exc:
                 raise ValueError(f"{c.name}: {exc}") from exc
 
-            theta_skin_fe = (fe[:, 3:4] + flux[:, 1:2] / (ch_fe * U_fe))
+            if c.surface_tskin is None or cfg.skin_temperature == "flux":
+                theta_skin_fe = _inferred_skin_theta(fe[:, 3:4], flux[:, 1:2], ch_fe, U_fe)
+            else:
+                theta_skin_fe = _skin_theta_from_tskin(
+                    c.surface_tskin.reshape(-1, 1), fe[:, 3:4], _surface_q_v(c, scaling), fe[:, 0:1], cfg.physics)
 
-            if not bool((torch.isfinite(ch_fe) & (ch_fe > 0.0) & torch.isfinite(theta_skin_fe)
+            if not bool((torch.isfinite(ch_fe) & torch.isfinite(theta_skin_fe)
                 & (theta_skin_fe > 0.0)
             ).all()):
-                raise ValueError(f"{c.name}: invalid heat coefficient or inferred skin theta.")
+                raise ValueError(f"{c.name}: invalid heat coefficient or skin theta.")
 
         surface_fe.append(fe)
         surface_z0m.append(roughness)
+        surface_z0t.append(heat_roughness)
+        surface_theta_skin.append(theta_skin_fe)
 
         model_xyt = (physical_xyt - model_off[[0, 1, 3]]) / model_scale[[0, 1, 3]]
 
@@ -541,8 +565,9 @@ def stack_cases(cases: list[ConditionalCase], cfg: ConditionalTrainConfig) -> Ca
         change = dict(base_v=none, base_d=none, base_h=none, node_coords=none,
                       node_sizes=none.long(), interior_node=none.long(), initial_node=none.long(),
                       boundary_node=none.long(), surface_node=none.long(), t0=none, span=none)
+    canopy, canopy_time = _stack_canopy(cases, grids, source_off, source_scale, cfg)
     return CaseBatch(
-        **change,
+        **change, canopy=canopy, canopy_time=canopy_time,
         z=torch.stack([c.z for c in cases]),
         interior=cat(interior),
         targets=cat([c.targets for c in cases]), target_mask=cat([c.target_mask for c in cases]),
@@ -553,10 +578,51 @@ def stack_cases(cases: list[ConditionalCase], cfg: ConditionalTrainConfig) -> Ca
         surface=cat(surface), terrain_x=torch.stack([g[0] for g in grids]),
         terrain_y=torch.stack([g[1] for g in grids]), terrain_h=torch.stack([g[2] for g in grids]),
         surface_geometry=cat(geometry), surface_fe_state=cat(surface_fe), surface_z0m=cat(surface_z0m),
+        surface_z0t=cat(surface_z0t), surface_theta_skin=cat(surface_theta_skin),
         # SOURCE-normalized bounds, deliberately kept unconverted.
         box_lo=torch.stack([c.interior.amin(dim=0) for c in cases]), box_hi=torch.stack([c.interior.amax(dim=0) for c in cases]),
         interior_sizes=sizes(interior), initial_sizes=sizes(initial), boundary_sizes=sizes(boundary), surface_sizes=sizes(surface),
     )
+
+def _stack_canopy(cases, grids, source_off, source_scale, cfg) -> tuple[torch.Tensor, torch.Tensor]:
+    """The canopy and canopy_time members of a CaseBatch (empty when the cases have no canopy)."""
+    if all(c.canopy is None for c in cases):
+        return torch.zeros(0), torch.zeros(0)
+    if any(c.canopy is None for c in cases):
+        raise ValueError("Some cases of the batch have canopy fields and some do not.")
+    if cases[0].canopy.shape[1] >= len(cfg.physics.sgs_reference_z):
+        raise ValueError("Canopy fields must cover fewer levels than sgs_reference_z.")
+    fields_ = []
+    for c, (xs, ys, _) in zip(cases, grids):
+        f = c.canopy.reshape(*c.canopy.shape[:2], len(xs), len(ys), 3)
+        fields_.append(torch.nn.functional.pad(f, (0, 0, 0, 0, 0, 0, 0, 1)))   # zero level on top
+    return torch.stack(fields_), torch.stack([c.times * source_scale[3] + source_off[3] for c in cases])
+
+
+def _canopy_at(b: CaseBatch, physical: torch.Tensor, h: torch.Tensor, cfg) -> "torch.Tensor | None":
+    """Canopy fields (k * n, 3) at physical points (k, n, 4) over terrain h (k, n).
+
+    The value of the grid cell holding the point (cells jump, so no interpolation in
+    space), linear in time between snapshots, and zero above the stored levels."""
+    if b.canopy.numel() == 0:
+        return None
+    k, nt, nl = b.canopy.shape[:3]
+    levels = cfg.physics.sgs_reference_z[:nl]                                  # stored levels and the next one
+    edges = _device_constant(tuple((lo + hi) / 2 for lo, hi in zip(levels, levels[1:])),
+                             physical.device, physical.dtype)
+    reference_z = (physical[..., 2] - h) / (1.0 - h / cfg.terrain_top_height)
+    level = torch.bucketize(reference_z.contiguous(), edges)
+    mid = lambda ax: ((ax[:, 1:] + ax[:, :-1]) / 2).contiguous()
+    ix = torch.searchsorted(mid(b.terrain_x), physical[..., 0].contiguous())
+    iy = torch.searchsorted(mid(b.terrain_y), physical[..., 1].contiguous())
+    case = torch.arange(k, device=physical.device)[:, None]
+    t = physical[..., 3].contiguous()
+    it = torch.searchsorted(b.canopy_time, t, right=True).clamp(1, nt - 1) - 1
+    t0, t1 = b.canopy_time[case, it], b.canopy_time[case, it + 1]
+    s = ((t - t0) / (t1 - t0)).clamp(0.0, 1.0)[..., None]
+    at = lambda i: b.canopy[case, i, level, ix, iy]
+    return ((1.0 - s) * at(it) + s * at(it + 1)).reshape(-1, 3)
+
 
 def _per_case_mean(values: torch.Tensor, sizes: torch.Tensor, k: int) -> torch.Tensor:
     """Mean of per-point values within each case -> (k,)."""
@@ -705,6 +771,7 @@ def _surface_loss(model, b: CaseBatch, cfg, scaling, fns: StepFunctions,
         surface_heat_flux_scale=cfg.surface_heat_flux_scale,
         no_penetration_scale=cfg.no_penetration_scale,
         surface_fe_state=b.surface_fe_state, z0m=b.surface_z0m,
+        z0t=b.surface_z0t, theta_skin=b.surface_theta_skin,
         state_jacobian=state_jacobian, check_values=False,
         terrain_height=h, terrain_slopes=b.surface_geometry[:, 1:3],
         filter_width=filter_width,
@@ -759,17 +826,18 @@ def _pde_loss(model, coll: torch.Tensor, z: torch.Tensor, cfg, scaling, fns: Ste
     # stack_cases validated the query domain on CPU.
     filter_width = sgs_filter_width(altitude, height,
         cfg.physics, cfg.terrain_top_height, check_values=False)
+    canopy = _canopy_at(terrain_batch, physical.detach(), h.detach(), cfg)
 
     if use_taylor:
         res = fns.pde_residuals(model.net, coll, z, physics=cfg.physics,
             scaling=scaling, sizes=cfg.n_collocation, out=out, output_config=model.config,
-            filter_width=filter_width,
+            filter_width=filter_width, canopy=canopy,
         )
     else:
         res = cartesian_zero_forcing_residuals(
             coll, model(coll, z, cfg.n_collocation),
             physics=cfg.physics, scaling=scaling,
-            filter_width=filter_width,
+            filter_width=filter_width, canopy=canopy,
         )
     if raw_mse is not None:
         raw_mse.update({
@@ -945,7 +1013,7 @@ def _data_gradient_loss(pred: torch.Tensor, b: CaseBatch, k: int, cfg: "Conditio
     fz = d(err, 4) / zk
     fx = (d(err, 2) - zi * fz) / xi
     fy = (d(err, 3) - zj * fz) / yj
-    g2 = (fx ** 2 + fy ** 2 + fz ** 2) * cfg.terrain_xy_scale ** 2
+    g2 = (fx ** 2 + fy ** 2 + fz ** 2) * cfg.physics.sgs_dx * cfg.physics.sgs_dy
     m = b.target_mask.reshape(err.shape).movedim(-1, 2).reshape(-1, 1, nx, ny, nz)
     ok = (-torch.nn.functional.max_pool3d(-m, 3, stride=1, padding=1)).reshape(
         err.shape[0], err.shape[1], err.shape[-1], nx, ny, nz).movedim(2, -1)    # whole neighbourhood measured

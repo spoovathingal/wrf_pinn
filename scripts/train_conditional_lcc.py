@@ -124,11 +124,11 @@ def main() -> int:
     ap.add_argument(
         "--events", default=None,
         help="Append rank-zero training events to this JSONL file")
-    ap.add_argument("--terrain-top-height",type=float, default=4027.5,
+    ap.add_argument("--terrain-top-height",type=float, default=4036.45,
         help=("FE terrain-compression height H in metres; "
-            "4027.5 is the inferred CSTL value"),
+            "4036.45 is the BNF value"),
     )
-    ap.add_argument("--fe-surface-reference-z", type=float, default=10.125386238098145,
+    ap.add_argument("--fe-surface-reference-z", type=float, default=DEFAULT_PHYSICS.sgs_reference_z[0],
         help=("First FE reference-level height before terrain compression, "
             "in metres; its local height above ground is z_ref*(1-h/H)"),
     )
@@ -177,6 +177,9 @@ def main() -> int:
     ap.add_argument("--fourier-sigma", type=float, nargs=4, default=(1.0, 1.0, 1.0, 1.0),
                     metavar=("X", "Y", "Z", "T"),
                     help="frequency spread per coordinate, cycles per model-coordinate unit")
+    ap.add_argument("--skin-temperature", choices=("flux", "tskin"), default="flux",
+                    help="surface-layer skin theta: inferred so that the FE heat flux equals the case's htFlux, "
+                         "or from the case's tskin")
     ap.add_argument("--surface-weight", type=float, default=1.0)
     ap.add_argument("--data-gradient-weight", type=float, default=0.0,
                     help="weight of the data-gradient loss: d/dx, d/dy, d/dz at constant altitude of the prediction "
@@ -303,7 +306,7 @@ def main() -> int:
             weight_surface=args.surface_weight, weight_data_gradient=args.data_gradient_weight, weight_spectral=args.spectral_weight, seed=args.seed, stop_epoch=args.stop_epoch,
             loss_weights=args.loss_weights, optimizer=args.optimizer,
             source_scaling=source_scaling, scaling=scaling,
-            terrain_xy_scale=args.grid_spacing,
+            terrain_xy_scale=args.grid_spacing, skin_temperature=args.skin_temperature,
             terrain_top_height=args.terrain_top_height, fe_surface_reference_z=args.fe_surface_reference_z,
             physics=physics,
             flux_offset=tuple(recipe["flux_offset"]),
@@ -355,6 +358,12 @@ def main() -> int:
 
         log.info("PDE: %d residuals; TKE transport equation disabled",
             physics.residual_dim)
+        log.info("surface layer: heat roughness %s, skin temperature %s",
+            "z0m" if first.surface_z0t is None else "z0t from the cases",
+            "inferred from htFlux" if first.surface_tskin is None or args.skin_temperature == "flux" else "tskin from the cases")
+        log.info("canopy: %s", "none in the cases, terms off" if first.canopy is None else
+            f"drag, heat and moisture terms on in the lowest {first.canopy.shape[1]} levels; "
+            f"c_d={physics.canopy_drag_coefficient:g}")
 
         if args.lazy:
             hist = train_conditional(

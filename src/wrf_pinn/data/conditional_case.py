@@ -11,8 +11,6 @@ from pathlib import Path
 import torch
 import numpy as np
 
-from wrf_pinn.data.seven_var import COMPLETED_MEMBERS, complete_seven_var
-
 #: Variables carried in the conditioning fields and predicted by the model.
 STATE_VARS: tuple[str, ...] = ("u", "v", "w", "theta", "p_prime", "q_v", "e_sgs", "rho_d")
 #: Interior sample coordinate columns.
@@ -42,6 +40,9 @@ class ConditionalCase:
     target_mask: object         # (n_pts, n_state): 1 where measured
     times: object               # (n_times,): window snapshot times
     initial_raw: object = None  # (n_state, nz, nx*ny): exact initial field (--keep-raw cases)
+    canopy: object = None       # physical (n_times, n_levels, nx*ny, 3): leaf area density, heat, moisture source
+    surface_z0t: object = None    # physical heat roughness [m], (n_times, n_surface, 1)
+    surface_tskin: object = None  # physical skin temperature [K], (n_times, n_surface, 1)
     state_vars: tuple[str, ...] = STATE_VARS
     coord_names: tuple[str, ...] = COORD_NAMES
     face_names: tuple[str, ...] = FACE_NAMES
@@ -76,6 +77,9 @@ class ConditionalCase:
             target_mask=t(self.target_mask),
             times=t(self.times),
             initial_raw=None if self.initial_raw is None else t(self.initial_raw),
+            canopy=None if self.canopy is None else t(self.canopy),
+            surface_z0t=None if self.surface_z0t is None else t(self.surface_z0t),
+            surface_tskin=None if self.surface_tskin is None else t(self.surface_tskin),
             state_vars=self.state_vars,
             coord_names=self.coord_names,
             face_names=self.face_names,
@@ -114,19 +118,13 @@ def read_conditional_case(npz_path: str | Path, latent: str = "pod",
         raise FileNotFoundError(f"Conditional case not found: {path}.")
 
     with np.load(path) as blob:
-        seven = ("targets" in blob.files and blob["targets"].shape[-1] == len(STATE_VARS) - 1)
-        needed = [k for k in _CASE_MEMBERS if not (seven and k in COMPLETED_MEMBERS)]
-        missing = [k for k in needed if k not in blob.files]
+        missing = [k for k in _CASE_MEMBERS if k not in blob.files]
         if missing:
             raise ValueError(f"Case {path} missing members: {missing}.")
-        members = {k: blob[k].astype(np.float32) for k in needed}
+        members = {k: blob[k].astype(np.float32) for k in _CASE_MEMBERS}
         members["interior"] = (blob["interior"].astype(np.float32) if "interior" in blob.files
                                else interior_from_grid(members["initial_coords"],
                                                        members["boundary_coords"]))
-        if seven:   # no rho_d: rebuilt from the equation of state (see seven_var)
-            if not initial_from_targets:
-                raise ValueError(f"Case {path} has 7 variables; read it with initial_from_targets.")
-            members.update(complete_seven_var(path, members, blob))
         targets = members["targets"]
 
         if targets.ndim != 2 or targets.shape[1] != len(STATE_VARS):
@@ -139,6 +137,9 @@ def read_conditional_case(npz_path: str | Path, latent: str = "pod",
             raise ValueError(
                 f"Case {path} has different numbers of targets and interior coordinates."
             )
+
+        if "canopy_lad" in blob.files:
+            members["canopy"] = read_canopy(blob, path, len(members["times"]))
 
         surface = members["surface"]
         fe = members["surface_fe_state"]
@@ -169,6 +170,12 @@ def read_conditional_case(npz_path: str | Path, latent: str = "pod",
             raise ValueError(
                 f"Case {path}: physical FE density and theta must be positive.")
 
+        for name in ("surface_z0t", "surface_tskin"):
+            if name in blob.files:
+                a = members[name] = blob[name].astype(np.float32)
+                if a.shape != (nt, ns, 1) or not np.isfinite(a).all() or (a <= 0.0).any():
+                    raise ValueError(f"Case {path}: {name} must be positive with shape ({nt}, {ns}, 1).")
+
         if np.any(z0m <= 0.0):
             raise ValueError(f"Case {path}: surface_z0m must be positive.")
 
@@ -190,7 +197,13 @@ def read_conditional_case(npz_path: str | Path, latent: str = "pod",
                 raise ValueError("initial_from_targets uses no POD; use a raw or encoder latent.")
             if time_mean:
                 members["targets"] = window_mean(members["targets"], len(members["times"]))
+                if "canopy" in members:      # the same leads as the targets' mean
+                    members["canopy"] = np.broadcast_to(
+                        members["canopy"][1:].mean(0), members["canopy"].shape).copy()
             members.update(first_lead_as_initial(members, path))
+            for name in ("canopy", "surface_z0t", "surface_tskin"):
+                if name in members:          # start at the first lead, like times
+                    members[name] = members[name][1:]
             members["z"] = latent_vector(
                 {"bnd_raw": members.pop("bnd_raw"), "ini_raw": members["initial_raw"],
                  "terrain": members["terrain"]}, latent)
@@ -213,6 +226,18 @@ def read_conditional_case(npz_path: str | Path, latent: str = "pod",
     members["boundary"] = np.stack([bnd[v] for v in STATE_VARS], axis=0).astype(np.float32)
     members["initial"] = np.stack([ini[v] for v in STATE_VARS], axis=0).astype(np.float32)
     return _finish_case(path, members)
+
+
+def read_canopy(blob, path: Path, nt: int) -> np.ndarray:
+    """Canopy fields of the lowest grid levels, physical, (nt, n_levels, nx*ny, 3): leaf area
+    density (fixed in time), heat source, moisture source. Points run x slow, y fast."""
+    lad, heat, moisture = (blob[k].astype(np.float32) for k in ("canopy_lad", "canopy_sh", "canopy_sq"))
+    if heat.shape != (nt, *lad.shape) or moisture.shape != heat.shape or lad.shape[1] != len(blob["terrain"]):
+        raise ValueError(f"Case {path}: canopy shapes {lad.shape}, {heat.shape}, {moisture.shape} do not match.")
+    canopy = np.stack([np.broadcast_to(lad, heat.shape), heat, moisture], axis=-1)
+    if not np.isfinite(canopy).all() or (lad < 0.0).any():
+        raise ValueError(f"Case {path}: canopy fields must be finite, leaf area density nonnegative.")
+    return canopy
 
 
 def _finish_case(path: Path, members: dict) -> ConditionalCase:
