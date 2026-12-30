@@ -10,7 +10,7 @@ from wrf_pinn.config.physics import PhysicsConfig
 from wrf_pinn.physics.grid_ops import TileGrid
 from wrf_pinn.physics.residuals_tke import (C_EPS, P, RHO, THETA, U, W, filter_width, pair_terms, tke_loss, tke_residual,
                                             tke_terms, window_moments)
-ZSTAR = torch.tensor(PhysicsConfig().sgs_reference_z)
+ZSTAR = torch.tensor(PhysicsConfig().sgs_reference_z)[:51]
 G = PhysicsConfig().constants.gravity
 COS = torch.cos(2 * math.pi * torch.arange(15) / 15.0)[None, :, None, None, None]     # (1, 15, 1, 1, 1)
 
@@ -18,7 +18,7 @@ COS = torch.cos(2 * math.pi * torch.arange(15) / 15.0)[None, :, None, None, None
 def _window(shear_rate=0.0, a=0.0, b=0.0, w_sign=-1.0):
     """u' = a cos, w' = w_sign a cos, theta' = b cos; mean u = shear_rate * z, theta 300 K, rho_d 1.1 kg/m^3."""
     H = torch.zeros(1, 32, 32)
-    g = TileGrid(H, ZSTAR, 4027.5)
+    g = TileGrid(H, ZSTAR, 4036.45)
     fluct = torch.zeros(1, 15, 6, 32, 32, 51)
     fluct[:, :, U] = a * COS
     fluct[:, :, W] = w_sign * a * COS
@@ -56,7 +56,7 @@ def test_buoyancy_and_dissipation():
     assert torch.allclose(t["buoyancy"], torch.full_like(t["buoyancy"], G / 300.0 * 0.2), rtol=1e-4)
     delta = filter_width(g, H)
     assert torch.allclose(t["dissipation"], C_EPS * 0.01 / delta)
-    assert 15.0 < delta[0, 0, 0, 1] < 30.0                                     # about (15 m x 15 m x 20 m)^(1/3)
+    assert 15.0 < delta[0, 0, 0, 1] < 30.0                                     # about (50 m x 50 m x 5 m)^(1/3)
 
 
 def test_pressure_switch_and_loss():
@@ -94,7 +94,7 @@ def test_pair_storage():
     f1, mean, H, _ = _window(a=1.0, w_sign=1.0)
     f2, *_ = _window(a=2.0, w_sign=1.0)
     H2 = H.expand(2, -1, -1)
-    g2 = TileGrid(H2, ZSTAR, 4027.5)
+    g2 = TileGrid(H2, ZSTAR, 4036.45)
     e = torch.rand(2, 32, 32, 51) * 1e-3
     t = pair_terms(torch.cat([f1, f2]), mean.expand(2, -1, -1, -1, -1), e, H2, g2, equation="reduced")
     assert t["residual"].shape == (1, 32, 32, 51)
@@ -109,7 +109,7 @@ def test_stress_pair_terms_match_pair_terms():
     f2 = _window(shear_rate=0.01, a=1.5)[0]
     mean[:, 1] = 2.0 + 0.001 * torch.arange(32.0)[None, :, None, None]                       # v varies in x
     fluct, M = torch.cat([f1, f2]), torch.cat([mean, mean])
-    H2 = torch.cat([H, H]); g = TileGrid(H2, ZSTAR, 4027.5)
+    H2 = torch.cat([H, H]); g = TileGrid(H2, ZSTAR, 4036.45)
     e32 = torch.rand(2, 32, 32, 51)
     ref = pair_terms(fluct, M, e32, H2, g, pressure=False, equation="reduced")
     stress = torch.stack([window_moments(fluct)["stress"][:, i, i] for i in range(3)], 1)

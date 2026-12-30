@@ -18,7 +18,8 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader, Dataset
 
-from wrf_pinn.data.fluct_minutes import GRID, VARS, case_path, completion, read_window, read_window_tke
+from wrf_pinn.data.fluct_minutes import (VARS, case_names, case_path, completion, next_window, read_window,
+                                          read_window_tke)
 from wrf_pinn.models.fluct_fno import build_fluct_fno, relative_l2
 from wrf_pinn.physics.grid_ops import TileGrid
 from wrf_pinn.physics.residuals_tke import pair_terms, tke_loss, tke_terms
@@ -67,12 +68,13 @@ CUDA = dev.startswith("cuda")
 peak = lambda: torch.cuda.max_memory_allocated() / 2**30 if CUDA else 0.0
 torch.manual_seed(0)
 torch.backends.cuda.matmul.allow_tf32 = True; torch.backends.cudnn.allow_tf32 = True
-meta = json.load(open(args.cases_dir / "metadata.json"))
 C = completion(args.cases_dir)
-NV, NM = len(VARS), 15
+GRID, NV, NM = C["grid"], len(VARS), 15
+if C["dt"] != 900.0:
+    raise SystemExit("this script needs 15-minute windows of 15 one-minute leads (preprocess_bnf.py --snapshots 16)")
 
 def pick(split, n):
-    names = sorted(meta["cases"][split])
+    names = case_names(args.cases_dir, split)
     return [names[i] for i in np.sort(np.random.default_rng(0).permutation(len(names))[:n])] if n else names
 
 
@@ -270,8 +272,7 @@ class TKEPairs(TKEWindows):
 
     def __init__(self, split, names, norm):
         have = set(names)
-        nxt = lambda n: f"{n.split('_win')[0]}_win{int(n.split('_win')[1]) + 1:02d}"
-        super().__init__(split, [m for n in names if nxt(n) in have for m in (n, nxt(n))], norm)
+        super().__init__(split, [m for n in names if next_window(n) in have for m in (n, next_window(n))], norm)
 
     def __len__(self):
         return len(self.names) // 2

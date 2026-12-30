@@ -296,6 +296,22 @@ def _diagnostic_sgs_coefficients(
 
     return (n_squared, mixing_length, k_m, k_scalar)
 
+def _canopy_terms(u, v, w, rho_d, pressure, canopy, physics):
+    """Canopy terms, as they enter the left side of the x, y, z momentum, potential
+    temperature and water-vapor equations. All inputs are physical values (n, 1);
+    ``canopy`` (n, 3) holds leaf area density (m-1), heat source (W m-3) and
+    moisture source (kg m-3 s-1). None (no canopy data) gives zeros."""
+    if canopy is None:
+        return (0.0,) * 5
+    c = physics.constants
+    lad, heat, moisture = canopy.split(1, dim=1)
+    speed = torch.sqrt(u.square() + v.square() + w.square() + 1.0e-12)   # finite gradient at rest
+    drag = rho_d * physics.canopy_drag_coefficient * lad * speed
+    exner = (pressure / c.reference_pressure).pow(c.kappa)
+    return (drag * u, drag * v, drag * w,
+            -heat / (c.dry_air_specific_heat_cp * exner),
+            -moisture / physics.q_v_to_kg_per_kg)          # to the data's q_v units
+
 def cartesian_zero_forcing_residuals(
     coordinates: torch.Tensor,
     state: torch.Tensor,
@@ -303,6 +319,7 @@ def cartesian_zero_forcing_residuals(
     scaling: ResidualScalingConfig = DEFAULT_RESIDUAL_SCALING,
     *,
     filter_width: torch.Tensor,
+    canopy: "torch.Tensor | None" = None,
 ) -> TensorDict:
     """Compute six moist Cartesian residuals with TKE-dependent SGS closure.
 
@@ -321,6 +338,9 @@ def cartesian_zero_forcing_residuals(
         Affine maps from normalized coordinates/state variables to physical
         coordinates/state variables. Identity scaling preserves the old
         behavior.
+    canopy:
+        Physical leaf area density, heat and moisture sources, shape
+        ``(n_points, 3)`` (see ``_canopy_terms``). None leaves the canopy out.
 
     Returns
     -------
@@ -470,33 +490,36 @@ def cartesian_zero_forcing_residuals(
     tau_q_v_y_y = grad_tau_q_v_y[:, 1:2]
     tau_q_v_z_z = grad_tau_q_v_z[:, 2:3]
 
+    canopy_u, canopy_v, canopy_w, canopy_theta, canopy_q_v = _canopy_terms(
+        u, v, w, rho_d, pressure, canopy, physics)
+
     # Loss
     mass = rho_d_t + rho_d_u_x + rho_d_v_y + rho_d_w_z
 
     x_momentum = (
         rho_d_u_t + rho_d_uu_x + rho_d_uv_y + rho_d_uw_z  
-        + density_ratio*p_prime_x + tau_xx_x + tau_xy_y + tau_xz_z
+        + density_ratio*p_prime_x + tau_xx_x + tau_xy_y + tau_xz_z + canopy_u
     )
 
     y_momentum = (
         rho_d_v_t + rho_d_uv_x + rho_d_vv_y + rho_d_vw_z
-        + density_ratio*p_prime_y + tau_xy_x + tau_yy_y + tau_yz_z
+        + density_ratio*p_prime_y + tau_xy_x + tau_yy_y + tau_yz_z + canopy_v
     )
 
     z_momentum = (
         rho_d_w_t + rho_d_uw_x + rho_d_vw_y + rho_d_ww_z
         + density_ratio*(p_prime_z + physics.constants.gravity * rho_m_prime) 
-        + tau_xz_x + tau_yz_y + tau_zz_z
+        + tau_xz_x + tau_yz_y + tau_zz_z + canopy_w
     )
 
     potential_temperature = (
         rho_d_theta_t + rho_d_u_theta_x + rho_d_v_theta_y + rho_d_w_theta_z
-        + tau_theta_x_x + tau_theta_y_y + tau_theta_z_z
+        + tau_theta_x_x + tau_theta_y_y + tau_theta_z_z + canopy_theta
     )
 
     water_vapor = (
         rho_d_q_v_t + rho_d_u_q_v_x + rho_d_v_q_v_y + rho_d_w_q_v_z
-        + tau_q_v_x_x + tau_q_v_y_y + tau_q_v_z_z
+        + tau_q_v_x_x + tau_q_v_y_y + tau_q_v_z_z + canopy_q_v
     )
 
     return {
@@ -520,6 +543,7 @@ def cartesian_zero_forcing_residuals_taylor(
     *,
     output_config: ConditionalModelConfig,
     filter_width: Jet,
+    canopy: "torch.Tensor | None" = None,
 ) -> TensorDict:
     """The residuals of ``cartesian_zero_forcing_residuals``, without nested autograd.
 
@@ -624,33 +648,36 @@ def cartesian_zero_forcing_residuals_taylor(
     tau_q_v_y_y = (-rho_d * k_q_v * q_v.deriv(1)).d[1]
     tau_q_v_z_z = (-rho_d * k_q_v * q_v.deriv(2)).d[2]
 
+    canopy_u, canopy_v, canopy_w, canopy_theta, canopy_q_v = _canopy_terms(
+        u.v, v.v, w.v, rho_d.v, pressure.v, canopy, physics)
+
     ratio = density_ratio.v
     mass = rho_d_t + rho_d_u_x + rho_d_v_y + rho_d_w_z
 
     x_momentum = (
         rho_d_u_t + rho_d_uu_x + rho_d_uv_y + rho_d_uw_z
-        + ratio * p_prime_x + tau_xx_x + tau_xy_y + tau_xz_z
+        + ratio * p_prime_x + tau_xx_x + tau_xy_y + tau_xz_z + canopy_u
     )
 
     y_momentum = (
         rho_d_v_t + rho_d_uv_x + rho_d_vv_y + rho_d_vw_z
-        + ratio * p_prime_y + tau_xy_x + tau_yy_y + tau_yz_z
+        + ratio * p_prime_y + tau_xy_x + tau_yy_y + tau_yz_z + canopy_v
     )
 
     z_momentum = (
         rho_d_w_t + rho_d_uw_x + rho_d_vw_y + rho_d_ww_z
         + ratio * (p_prime_z + physics.constants.gravity * rho_m_prime)
-        + tau_xz_x + tau_yz_y + tau_zz_z
+        + tau_xz_x + tau_yz_y + tau_zz_z + canopy_w
     )
 
     potential_temperature = (
         rho_d_theta_t + rho_d_u_theta_x + rho_d_v_theta_y + rho_d_w_theta_z
-        + tau_theta_x_x + tau_theta_y_y + tau_theta_z_z
+        + tau_theta_x_x + tau_theta_y_y + tau_theta_z_z + canopy_theta
     )
 
     water_vapor = (
         rho_d_q_v_t + rho_d_u_q_v_x + rho_d_v_q_v_y + rho_d_w_q_v_z
-        + tau_q_v_x_x + tau_q_v_y_y + tau_q_v_z_z
+        + tau_q_v_x_x + tau_q_v_y_y + tau_q_v_z_z + canopy_q_v
     )
 
     return {

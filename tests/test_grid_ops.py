@@ -4,14 +4,14 @@ import torch
 from wrf_pinn.config.physics import PhysicsConfig
 from wrf_pinn.physics.grid_ops import TileGrid, interior_mask
 
-ZT = 4027.5
-ZSTAR = torch.tensor(PhysicsConfig().sgs_reference_z)
+ZT = 4036.45
+ZSTAR = torch.tensor(PhysicsConfig().sgs_reference_z)[:51]
 
 
 def _hilly(n=1):
     x = torch.arange(32, dtype=torch.float64) * PhysicsConfig().sgs_dx
     X, Y = torch.meshgrid(x, x, indexing="ij")
-    return (200.0 + 30.0 * torch.sin(X / 150.0) + 20.0 * torch.cos(Y / 200.0))[None].expand(n, -1, -1), X, Y
+    return (200.0 + 30.0 * torch.sin(X / 500.0) + 20.0 * torch.cos(Y / 670.0))[None].expand(n, -1, -1), X, Y
 
 
 def test_height_has_unit_vertical_and_zero_horizontal_derivative():
@@ -29,9 +29,9 @@ def test_analytic_field_on_sloped_terrain():
     g = TileGrid(H, ZSTAR, ZT)
     z = g.altitude[0].double()
     X, Y = X[..., None].expand_as(z), Y[..., None].expand_as(z)
-    s, c, ez = torch.sin(X / 120), torch.cos(Y / 90), torch.exp(-z / 800)
+    s, c, ez = torch.sin(X / 400), torch.cos(Y / 300), torch.exp(-z / 800)
     f = (s * c * ez + 1e-6 * z ** 2)[None].float()
-    exact = (torch.cos(X / 120) / 120 * c * ez, -s * torch.sin(Y / 90) / 90 * ez, -s * c * ez / 800 + 2e-6 * z)
+    exact = (torch.cos(X / 400) / 400 * c * ez, -s * torch.sin(Y / 300) / 300 * ez, -s * c * ez / 800 + 2e-6 * z)
     m = interior_mask((32, 32, 51))
     for d, t in zip((g.ddx(f), g.ddy(f), g.ddz(f)), exact):
         assert ((d[0] - t)[m].abs().max() / t[m].abs().max()) < 1e-2

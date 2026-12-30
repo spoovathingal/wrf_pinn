@@ -1,7 +1,7 @@
 """Mean PINN -> PINO coupling, trained in the PINN's loop (train_conditional(..., pino=PinoCoupling(...))).
 
 Each step the PINN batch is pairs of consecutive windows of a tile (window k, then window k + 1). After the PINN passes,
-the PINN is evaluated on every case's 32 x 32 x 51 grid; its mean u, v, w, theta and the ground height go into the
+the PINN is evaluated on every case's grid; its mean u, v, w, theta and the ground height go into the
 normal-stress FNO (models/fluct_fno.py). PINO loss = relative L2 of u'u' v'v' w'w' against the simulation
 + tke_weight * reduced TKE residual (physics/residuals_tke.stress_pair_terms), with the PINN's mean velocity in the
 advection and the simulation's <e_sgs^1.5> in the dissipation. The residual is divided by the batch's rms dissipation
@@ -20,24 +20,18 @@ import numpy as np
 import torch
 
 from wrf_pinn.data.conditional_case import STATE_VARS
-from wrf_pinn.data.fluct_minutes import GRID, completion, read_window, read_window_tke
+from wrf_pinn.data.fluct_minutes import completion, next_window, read_window, read_window_tke
 from wrf_pinn.models.fluct_fno import inputs_from_fields, load_fluct_fno, relative_l2
 from wrf_pinn.physics.grid_ops import TileGrid, interior_mask
 from wrf_pinn.physics.residuals_tke import stress_pair_terms, tke_loss
 
 LR = 1e-4                                    # AdamW peak; follows the PINN schedule (step lr_scale): fine-tuning a trained FNO
 MEAN_VARS = [STATE_VARS.index(v) for v in ("u", "v", "w", "theta")]
-N_NODE = int(np.prod(GRID))
-
-
-def next_window(name: str) -> str:
-    tile, win = name.split("_win")
-    return f"{tile}_win{int(win) + 1:02d}"
 
 
 def read_extra(path, C: dict) -> dict:
     """Per case, on the host: simulation normal stresses (3, *GRID) m^2/s^2, its mean u v w theta (4, *GRID), height
-    (32, 32) m, <e_sgs^1.5> (*GRID), z* (51,), and node (N_NODE,): grid cell of each initial-grid point, in the PINN's
+    (nx, ny) m, <e_sgs^1.5> (*GRID), z* (nz,), and node (nx*ny*nz,): grid cell of each initial-grid point, in the PINN's
     point order. A module function so DataLoader workers can pickle it."""
     mean, fluct, h = read_window(path, C)
     e32, zs = read_window_tke(path, C)
@@ -45,7 +39,7 @@ def read_extra(path, C: dict) -> dict:
         ic = blob["initial_coords"]
     ix, iy, iz = (np.unique(ic[:, k], return_inverse=True)[1].ravel() for k in range(3))
     out = {"stress": (fluct[:, :3] ** 2).mean(0), "sim_mean": mean[:4], "height": h, "e32": e32, "zstar": zs,
-           "node": (ix * GRID[1] + iy) * GRID[2] + iz}
+           "node": (ix * C["grid"][1] + iy) * C["grid"][2] + iz}
     return {k: torch.from_numpy(np.ascontiguousarray(v)) for k, v in out.items()}
 
 
@@ -55,7 +49,9 @@ class PinoCoupling:
         self.fno_dir, self.out_dir = Path(fno_dir), Path(out_dir) / "pino"
         self.tke_weight, self.zt = tke_weight, float(terrain_top_height)
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else torch.device(device)
-        self.read = partial(read_extra, C=completion(cases_dir))
+        c = completion(cases_dir)
+        self.read = partial(read_extra, C=c)
+        self.grid, self.n_node, self.dt = c["grid"], int(np.prod(c["grid"])), c["dt"]
         names = {Path(p).stem: i for i, p in enumerate(case_paths)}
         self.pairs = torch.tensor([(i, names[next_window(n)]) for n, i in names.items() if next_window(n) in names])
         if not len(self.pairs):
@@ -69,7 +65,7 @@ class PinoCoupling:
             self.opt.load_state_dict(torch.load(self.out_dir / "opt.pt", map_location=self.device))
         self.scale = torch.tensor([getattr(scaling, v).scale for v in STATE_VARS], device=self.device)
         self.offset = torch.tensor([getattr(scaling, v).offset for v in STATE_VARS], device=self.device)
-        self.mask = interior_mask(GRID, device=self.device)
+        self.mask = interior_mask(self.grid, device=self.device)
         self.means, self.sim_means, self.log = [], [], {}
         print(f"PINO: {'resumed from ' + str(self.out_dir) if resume else 'init ' + str(self.fno_dir)}; "
               f"{len(self.pairs)} window pairs; tke weight {tke_weight:g}; AdamW lr {LR:g}", file=sys.stderr, flush=True)
@@ -86,8 +82,8 @@ class PinoCoupling:
         Also keeps the simulation means from the same batch rows, for the step-1 mapping check."""
         start = 0
         for i, size in enumerate(b.interior_sizes.tolist()):
-            lead = size // N_NODE // 2
-            rows = slice(start + lead * N_NODE, start + (lead + 1) * N_NODE)
+            lead = size // self.n_node // 2
+            rows = slice(start + lead * self.n_node, start + (lead + 1) * self.n_node)
             pred = model(b.interior[rows], model.encode(b.z[i:i + 1])) * self.scale + self.offset
             self.means.append(pred[:, MEAN_VARS].T)
             self.sim_means.append((b.targets[rows] * self.scale + self.offset)[:, MEAN_VARS].T)
@@ -98,11 +94,11 @@ class PinoCoupling:
             self.grid_means(model, b)
 
     def _to_grid(self, rows, node):
-        """List of (4, N_NODE) in point order + node (k, N_NODE) -> (k, 4, *GRID)."""
+        """List of (4, n_node) in point order + node (k, n_node) -> (k, 4, *grid)."""
         k = len(rows)
-        g = torch.zeros(k, 4, N_NODE, device=self.device)
+        g = torch.zeros(k, 4, self.n_node, device=self.device)
         g.scatter_(2, node[:, None].expand(-1, 4, -1), torch.stack(rows))
-        return g.view(k, 4, *GRID)
+        return g.view(k, 4, *self.grid)
 
     def backward(self, extra: dict) -> None:
         """PINO forward, loss and backward on the collected means; call before the PINN optimizer step."""
@@ -119,7 +115,7 @@ class PinoCoupling:
         h = extra["height"]
         stress = self.model((inputs_from_fields(mean, h) - self.mu) / self.sd)
         data = relative_l2(stress, extra["stress"]).mean()
-        t = stress_pair_terms(stress, mean[:, :3], extra["e32"], h, TileGrid(h, extra["zstar"][0], self.zt))
+        t = stress_pair_terms(stress, mean[:, :3], extra["e32"], h, TileGrid(h, extra["zstar"][0], self.zt), dt=self.dt)
         rms = t["dissipation"][:, self.mask].detach().pow(2).mean().sqrt().clamp_min(1e-12)   # one scale: per level
         tke = tke_loss(t["residual"], None, self.mask) / rms ** 2              # it blows up where e_sgs ~ 0 aloft
         (data + self.tke_weight * tke).backward()

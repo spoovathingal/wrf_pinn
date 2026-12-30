@@ -6,13 +6,13 @@ Output (--out): tke_budget.npz with zstar (51,), terms (names), profile (terms, 
 columns, rms (terms, 51), scale (51,) per level for tke_loss = rms of the local source terms (buoyancy, shear,
 dissipation) combined, windows (names used). "residual" includes pressure transport; "residual_no_p" leaves it out.
 tke_budget.png with the profiles, if matplotlib is installed. Prints a table at a few heights."""
-import argparse, json
+import argparse
 from pathlib import Path
 
 import numpy as np
 import torch
 
-from wrf_pinn.data.fluct_minutes import case_path, completion, read_window, read_window_tke
+from wrf_pinn.data.fluct_minutes import case_names, case_path, completion, next_window, read_window, read_window_tke
 from wrf_pinn.physics.grid_ops import TileGrid, interior_mask
 from wrf_pinn.physics.residuals_tke import TERMS as BUDGET, pair_terms, tke_residual, tke_terms
 
@@ -26,34 +26,33 @@ ap.add_argument("--n", type=int, default=50, help="random windows, seed 0 (only 
 ap.add_argument("--storage", action="store_true", help="storage from each window and the next window of its tile")
 args = ap.parse_args()
 args.out.mkdir(parents=True, exist_ok=True)
-meta = json.load(open(args.cases_dir / "metadata.json"))
 C = completion(args.cases_dir)
 zt = float(C["terrain_top_height"])
-nxt = lambda n: f"{n.split('_win')[0]}_win{int(n.split('_win')[1]) + 1:02d}"
+nz = C["grid"][2]
 
 
 def find(name):
     """Path of a window in either split, or None."""
     for split in (args.split, *(s for s in ("train", "test") if s != args.split)):
-        if name in meta["cases"].get(split, ()) and case_path(args.cases_dir, split, name).exists():
+        if case_path(args.cases_dir, split, name).exists():
             return case_path(args.cases_dir, split, name)
 
 
-names = [n for n in sorted(meta["cases"][args.split]) if case_path(args.cases_dir, args.split, n).exists()
-         and (not args.storage or find(nxt(n)))]
+names = [n for n in case_names(args.cases_dir, args.split) if not args.storage or find(next_window(n))]
 names = [names[i] for i in np.sort(np.random.default_rng(0).permutation(len(names))[:args.n])]
 if not names:
     raise SystemExit(f"no {args.split} windows found under {args.cases_dir}")
 
-mask = interior_mask((32, 32, 51))
+mask = interior_mask(C["grid"])
 col = mask.any(-1)                                             # interior columns
-s1 = torch.zeros(len(TERMS), 51, dtype=torch.float64); s2 = torch.zeros_like(s1)
+s1 = torch.zeros(len(TERMS), nz, dtype=torch.float64); s2 = torch.zeros_like(s1)
 for k, name in enumerate(names):
-    paths = [case_path(args.cases_dir, args.split, name)] + ([find(nxt(name))] if args.storage else [])
+    paths = [case_path(args.cases_dir, args.split, name)] + ([find(next_window(name))] if args.storage else [])
     win = [read_window(p, C) + read_window_tke(p, C) for p in paths]           # (mean, fluct, h, e32, zs) per window
     mean, fluct, h, e32 = (torch.from_numpy(np.stack([w[i] for w in win])) for i in range(4))
     zs = win[0][4]
-    t = (pair_terms if args.storage else tke_terms)(fluct, mean, e32, h, TileGrid(h, torch.from_numpy(zs), zt))
+    t = (pair_terms if args.storage else tke_terms)(fluct, mean, e32, h, TileGrid(h, torch.from_numpy(zs), zt),
+                                                    **({"dt": C["dt"]} if args.storage else {}))
     t["residual_no_p"] = tke_residual(t, "full", pressure=False)
     t["residual_reduced"] = tke_residual(t, "reduced")
     for i, n in enumerate(TERMS):
