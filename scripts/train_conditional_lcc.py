@@ -177,6 +177,9 @@ def main() -> int:
     ap.add_argument("--fourier-sigma", type=float, nargs=4, default=(1.0, 1.0, 1.0, 1.0),
                     metavar=("X", "Y", "Z", "T"),
                     help="frequency spread per coordinate, cycles per model-coordinate unit")
+    ap.add_argument("--tile-coordinates", action="store_true",
+                    help="the network sees x, y from its own tile's corner instead of the position in the "
+                         "whole domain (needs --fourier-features and tiles that are all the same size)")
     ap.add_argument("--skin-temperature", choices=("flux", "tskin"), default="flux",
                     help="surface-layer skin theta: inferred so that the FE heat flux equals the case's htFlux, "
                          "or from the case's tskin")
@@ -216,6 +219,8 @@ def main() -> int:
     distributed = int(os.environ.get("WORLD_SIZE", "1")) > 1
     rank, world = 0, 1
     device = args.device
+    if device == "auto":
+        device = "cuda" if torch.cuda.is_available() else "cpu"
 
     if distributed:
         if args.device == "cpu" or not torch.cuda.is_available():
@@ -287,8 +292,18 @@ def main() -> int:
         paths = all_paths[rank::world]
         batch_cases = min(args.batch_cases, len(all_paths) // world)
 
+        tile = {}
+        if args.tile_coordinates:
+            axes = [np.unique(np.asarray(first.initial_coords)[:, k].astype(np.float64)) for k in (0, 1)]
+            step = [(a[-1] - a[0]) / (len(a) - 1) for a in axes]          # x, y are scaled alike in cases and model
+            tile = {"tile_span": tuple(float(d * len(a)) for d, a in zip(step, axes)),
+                    "tile_origin": tuple(float(a[0] - d / 2) for d, a in zip(step, axes))}   # cell edge
+            log.info("tile coordinates: x, y from each tile's corner; tile %.6g x %.6g m",
+                     *(s * v.scale for s, v in zip(tile["tile_span"], (scaling.x, scaling.y))))
+
         torch.manual_seed(args.seed)
         model_config = ConditionalModelConfig(
+            **tile,
             hidden_layers=args.hidden_layers, hidden_width=args.hidden_width,
             activation=args.activation, initializer=args.initializer,
             fourier_features=args.fourier_features, fourier_sigma=tuple(args.fourier_sigma),

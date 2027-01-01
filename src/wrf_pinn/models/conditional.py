@@ -50,6 +50,11 @@ class ConditionalModelConfig:
     #: in model-coordinate units (one unit = the coordinate's normalization span).
     fourier_features: int = 0
     fourier_sigma: tuple[float, ...] = (1.0, 1.0, 1.0, 1.0)
+    #: Tile width (x, y) and the corner all tiles are counted from, in model-coordinate units. Set:
+    #: the net sees x, y measured from its own tile's corner, so that what it learns on one tile
+    #: applies to all. Empty: position in the whole domain. Derivatives are the same either way.
+    tile_span: tuple[float, ...] = ()
+    tile_origin: tuple[float, ...] = ()
 
     # Dataset normalization: e_physical = tke_offset + tke_scale * e_normalized.
     tke_offset: float = 0.0
@@ -69,6 +74,9 @@ class ConditionalModelConfig:
     rho_d_initial_value: float = 1.0
 
     def __post_init__(self) -> None:
+        if self.tile_span and not (self.fourier_features and min(self.tile_span) > 0
+                                   and len(self.tile_span) == len(self.tile_origin) == 2):
+            raise ValueError("tile_span and tile_origin need two values each and fourier_features > 0.")
         if self.state_dim != DEFAULT_PHYSICS.state_dim:
             raise ValueError(
                 f"state_dim must be {DEFAULT_PHYSICS.state_dim}, "
@@ -338,6 +346,10 @@ class ConditionalModel(nn.Module):
         count for every case). The per-case forms multiply z through the first layer
         once per case instead of once per point: same math, without building an
         (n_points, latent_dim) copy of z. ``raw``: skip the output transform."""
+        if self.config.tile_span:
+            xy = coordinates[:, :2] - coordinates.new_tensor(self.config.tile_origin)
+            span = coordinates.new_tensor(self.config.tile_span)
+            coordinates = torch.cat([xy - torch.floor(xy / span).detach() * span, coordinates[:, 2:]], dim=1)
         if self.config.fourier_features:
             phase = 2.0 * math.pi * coordinates @ self.fourier_b.T
             coordinates = torch.cat([coordinates, torch.cos(phase), torch.sin(phase)], dim=1)
