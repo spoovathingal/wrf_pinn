@@ -721,7 +721,7 @@ def test_raw_projection_terrain(tmp_path):
     latent, it trains; without terrain the checkpoint keys stay weight and bias."""
     from wrf_pinn.data.conditional_case import read_conditional_case
     from wrf_pinn.models.conditional import RawProjection
-    assert set(RawProjection(10, 4).state_dict()) == {"weight", "bias"}
+    assert set(RawProjection(10, 4).state_dict()) == {"weight", "bias", "in_mean", "in_std"}
     paths = []
     for i in range(6):
         _write_raw_case_npz(tmp_path / f"c{i}.npz", i)

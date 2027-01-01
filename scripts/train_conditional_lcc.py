@@ -180,6 +180,11 @@ def main() -> int:
     ap.add_argument("--tile-coordinates", action="store_true",
                     help="the network sees x, y from its own tile's corner instead of the position in the "
                          "whole domain (needs --fourier-features and tiles that are all the same size)")
+    ap.add_argument("--product-modes", type=int, default=0,
+                    help="product decoder: this many learned spatial patterns, each times an amount set by the "
+                         "case, added to the network's output (0 = off)")
+    ap.add_argument("--standardize-input", action="store_true",
+                    help="--latent raw: give the encoder each variable and level minus its mean, over its spread")
     ap.add_argument("--skin-temperature", choices=("flux", "tskin"), default="flux",
                     help="surface-layer skin theta: inferred so that the FE heat flux equals the case's htFlux, "
                          "or from the case's tskin")
@@ -285,6 +290,9 @@ def main() -> int:
                 with np.load(all_paths[0]) as blob:
                     grid = tuple(int(v) for v in blob["initial_grid"][:2])
             encoder = RawProjection(z_dim, args.encoder_dim, terrain_grid=grid)
+            if args.standardize_input:
+                encoder.set_input_stats(*_raw_input_stats(all_paths, read),
+                                        tuple(np.moveaxis(first.boundary, 0, -1).shape))
             if args.terrain_input:
                 encoder.set_terrain_stats(*_terrain_stats(all_paths))
 
@@ -303,7 +311,7 @@ def main() -> int:
 
         torch.manual_seed(args.seed)
         model_config = ConditionalModelConfig(
-            **tile,
+            **tile, product_modes=args.product_modes,
             hidden_layers=args.hidden_layers, hidden_width=args.hidden_width,
             activation=args.activation, initializer=args.initializer,
             fourier_features=args.fourier_features, fourier_sigma=tuple(args.fourier_sigma),

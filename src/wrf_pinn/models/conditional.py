@@ -55,6 +55,10 @@ class ConditionalModelConfig:
     #: applies to all. Empty: position in the whole domain. Derivatives are the same either way.
     tile_span: tuple[float, ...] = ()
     tile_origin: tuple[float, ...] = ()
+    #: Product decoder: this many learned spatial patterns (functions of the coordinates alone), each
+    #: multiplied by an amount that depends on the case alone, summed and added to the network's output.
+    #: Lets one set of patterns describe every tile, as in DeepONet or a POD expansion. 0 = off.
+    product_modes: int = 0
 
     # Dataset normalization: e_physical = tke_offset + tke_scale * e_normalized.
     tke_offset: float = 0.0
@@ -246,13 +250,17 @@ class RawProjection(nn.Linear):
     """Raw z (flattened, as RawEncoder takes it) -> latent through one linear layer.
     terrain_grid=(nx, ny): z ends with the ground height (m) on that grid (x slow); its shape
     and mean channels (as in RawEncoder) go through 2-D convs and a linear layer, added to
-    the projection of the rest of z."""
+    the projection of the rest of z. The rest is first standardized with ``in_mean`` and ``in_std``
+    (``set_input_stats``; 0 and 1 until then, and for checkpoints saved before them): without it the
+    large common mean hides what differs from case to case."""
 
     def __init__(self, in_dim: int, out_dim: int = 256,
                  terrain_grid: "tuple[int, int] | None" = None, width: int = 32) -> None:
         self.n_ter = 0 if terrain_grid is None else terrain_grid[0] * terrain_grid[1]
         super().__init__(in_dim - self.n_ter, out_dim)
         self.out_dim = out_dim
+        self.register_buffer("in_mean", torch.zeros(self.in_features))
+        self.register_buffer("in_std", torch.ones(self.in_features))
         self.terrain = terrain_grid is not None
         if self.terrain:
             self.terrain_grid = tuple(terrain_grid)
@@ -261,6 +269,21 @@ class RawProjection(nn.Linear):
             with torch.no_grad():
                 n = stack(torch.zeros(1, 2, *self.terrain_grid)).shape[1]
             self.ter = nn.Sequential(stack, nn.Linear(n, out_dim))
+
+    def set_input_stats(self, mean: torch.Tensor, std: torch.Tensor, bnd_shape: tuple[int, int, int, int]) -> None:
+        """Per (state variable, level) mean and spread, (n_state, nz), laid out as z is: bnd_raw of
+        shape bnd_shape (face, time, z-slow face point, state), then ini_raw (state, z, x, y)."""
+        nv, nz = mean.shape
+        nf, nt, fl, _ = bnd_shape
+        n_xy = (self.in_features - nf * nt * fl * nv) // (nv * nz)
+        for buffer, v in ((self.in_mean, mean), (self.in_std, std.clamp_min(1e-6))):
+            face = v.T[:, None].expand(nz, fl // nz, nv).reshape(-1)
+            buffer.copy_(torch.cat([face.repeat(nf * nt), v[..., None].expand(nv, nz, n_xy).reshape(-1)]))
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        for name, fill in (("in_mean", torch.zeros_like), ("in_std", torch.ones_like)):
+            state_dict.setdefault(prefix + name, fill(getattr(self, name)))
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def set_terrain_stats(self, mean: float, std: float, shape_std: float) -> None:
         """Mean and spread of subdomain-mean height, and spread of height about it (m)."""
@@ -271,8 +294,8 @@ class RawProjection(nn.Linear):
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
         if not self.terrain:
-            return super().forward(z)
-        return super().forward(z[:, :-self.n_ter]) + self.ter(self.split_terrain(z))
+            return super().forward((z - self.in_mean) / self.in_std)
+        return super().forward((z[:, :-self.n_ter] - self.in_mean) / self.in_std) + self.ter(self.split_terrain(z))
 
 
 class ConditionalModel(nn.Module):
@@ -297,6 +320,11 @@ class ConditionalModel(nn.Module):
             self.register_buffer("fourier_b", torch.randn(m, config.coord_dim) * sigma)
         self.coord_features = config.coord_dim + 2 * m
         self.net = self._build(self.coord_features + width, config)
+        if config.product_modes:
+            w, act = config.hidden_width, ACTIVATIONS[config.activation]
+            self.trunk = nn.Sequential(nn.Linear(self.coord_features, w), act(), nn.Linear(w, w), act(),
+                                       nn.Linear(w, w), act(), nn.Linear(w, config.product_modes))
+            self.branch = nn.Linear(width, config.product_modes * config.state_dim)
 
     def encode(self, z: torch.Tensor) -> torch.Tensor:
         """The case latent the net sees: LayerNorm(encoder(z)), or z itself."""
@@ -361,6 +389,17 @@ class ConditionalModel(nn.Module):
             raw_state = self.net[1:](
                 first_layer(self.net[0], coordinates, z, sizes)
             )
+        if self.config.product_modes:
+            modes = self.config.product_modes
+            amount = self.branch(z).view(z.shape[0], modes, -1) / math.sqrt(modes)
+            patterns = self.trunk(coordinates)
+            if sizes is None and z.shape[0] in (1, patterns.shape[0]):
+                extra = (torch.einsum("nk,kv->nv", patterns, amount[0]) if z.shape[0] == 1
+                         else torch.einsum("nk,nkv->nv", patterns, amount))
+            else:
+                counts = [sizes] * z.shape[0] if isinstance(sizes, int) else sizes.tolist()
+                extra = torch.cat([p @ a for p, a in zip(patterns.split(counts), amount)])
+            raw_state = raw_state + extra
         return raw_state if raw else transform_state_output(raw_state, self.config)
 
 

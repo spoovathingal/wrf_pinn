@@ -1527,8 +1527,8 @@ def _maybe_resume(model, optimizer, history, config, device, balancer=None) -> i
             "use a new checkpoint path.")
 
     saved_model = (manifest.get("model") or {}).get("config")
-    if saved_model is not None:          # checkpoints from before tile coordinates
-        saved_model = {"tile_span": (), "tile_origin": (), **saved_model}
+    if saved_model is not None:          # checkpoints from before these settings
+        saved_model = {"tile_span": (), "tile_origin": (), "product_modes": 0, **saved_model}
     if saved_model != asdict(model.config):
         raise ValueError(
             "Checkpoint model configuration differs; use a new checkpoint path.")
